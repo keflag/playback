@@ -888,6 +888,22 @@ static void UnregisterEditHotkeys()
     UnregisterHotKey(g_hwnd, 9);
 }
 
+// F8~F12 批注功能键同样只在放映期间占用。进程常驻托盘，若启动即全局注册 F11，
+// 课后独立回放窗的 F11 全屏会被本隐藏窗的 WM_HOTKEY 截走；退出放映立即释放。
+static void RegisterFunctionHotkeys()
+{
+    RegisterHotKey(g_hwnd, 1, 0, VK_F12);
+    RegisterHotKey(g_hwnd, 2, 0, VK_F11);
+    RegisterHotKey(g_hwnd, 3, 0, VK_F10);
+    RegisterHotKey(g_hwnd, 4, 0, VK_F9);
+    RegisterHotKey(g_hwnd, 5, 0, VK_F8);
+}
+
+static void UnregisterFunctionHotkeys()
+{
+    for (int id = 1; id <= 5; ++id) UnregisterHotKey(g_hwnd, id);
+}
+
 // 每 400ms 跟着探测结果走一遍：进放映就显形并对齐放映窗口，退出放映就收墨存盘
 static void SyncOverlayToShow()
 {
@@ -913,6 +929,7 @@ static void SyncOverlayToShow()
             frameNeeded = true;
             SetPenEnabled(true, /*force=*/true);
             RegisterEditHotkeys();
+            RegisterFunctionHotkeys();
         }
 
         RECT cur{};
@@ -949,6 +966,7 @@ static void SyncOverlayToShow()
             SaveIfDirty();
             g_ink.ClearHistory();
             UnregisterEditHotkeys();
+            UnregisterFunctionHotkeys();
             g_live.clear();
             ShowWindow(g_hwnd, SW_HIDE);
             g_visible = false;
@@ -1420,13 +1438,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         return 2;
     }
 
-    // 窗口平时隐藏，只在检测到放映时出现；热键注册在窗口上，所以隐藏时也有效
-    RegisterHotKey(g_hwnd, 1, 0, VK_F12);
-    RegisterHotKey(g_hwnd, 2, 0, VK_F11);
-    RegisterHotKey(g_hwnd, 3, 0, VK_F10);
-    RegisterHotKey(g_hwnd, 4, 0, VK_F9);
-    RegisterHotKey(g_hwnd, 5, 0, VK_F8);
-
+    // 窗口平时隐藏，只在检测到放映时出现；F8~F12 与 Ctrl+Z/Y 热键都在进放映时才注册，
+    // 退出放映即释放，避免常驻进程在课后抢走回放窗/其他软件的按键。
     SetTimer(g_hwnd, 2, 250, nullptr);   // 放映探测
     SetTimer(g_hwnd, 1, 16, nullptr);    // 渲染节拍（约 60fps）
 
