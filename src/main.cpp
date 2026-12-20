@@ -40,6 +40,8 @@
 #include "freehand.h"
 #include "probe.h"
 #include "store.h"
+#include "session.h"
+#include "capture.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -120,6 +122,15 @@ static int    g_penModeIdx = 0;        // 0 软笔（默认）/ 1 硬笔
 static std::wstring g_loadedPres;      // 已经载入笔迹的演示文稿，避免重复读盘
 static std::wstring g_inkPath;         // 当前演示文稿的落盘路径（退出放映后 probe 会清 presName）
 static bool   g_dirty = false;
+
+// 课后回放会话录制：进放映建会话，状态变化记时间轴并抓关键帧，退出放映写 session.pb
+static sess::Recorder g_rec;
+static std::wstring   g_sessionDir;
+static double         g_showSinceMs = 0.0;
+static bool           g_sessPrevInShow = false;
+static bool           g_settlePending = false;
+static double         g_settleAtMs = 0.0;
+static double         g_lastFrameMs = -1.0e9;
 
 static const D2D1_COLOR_F kColors[] = {
     { 0.996f, 0.114f, 0.067f, 1.f },   // 红：鸿合 #FE1D11（真机截图与导出 XML 实测）
@@ -558,6 +569,8 @@ static void EndStroke(UINT32 pid)
              pid, static_cast<int>(s.pts.size()), s.tEnd - s.t0, x0, y0, x1, y1);
 
         s.geoDirty = true;
+        // 会话录制要在 move 进 InkBook 之前复制一份（Recorder 内部会换算会话时间）
+        if (g_rec.active()) g_rec.AddStroke(s);
         g_ink.AddStroke(PageKey(), std::move(s));
         g_dirty = true;
     }
@@ -1142,6 +1155,130 @@ static void OnToolbar(int id)
     }
 }
 
+// ---------------------------------------------------------------- 会话录制与关键帧
+
+static void StartSession(const std::wstring& presRaw, double now)
+{
+    const auto& st = g_probe.State();
+    const std::wstring id = sess::NewSessionId();
+
+    int w = st.screenRect.right - st.screenRect.left;
+    int h = st.screenRect.bottom - st.screenRect.top;
+    if (w <= 0 || h <= 0) {
+        w = GetSystemMetrics(SM_CXSCREEN);
+        h = GetSystemMetrics(SM_CYSCREEN);
+    }
+
+    // probe 的 presName 优先取 FullName（完整路径）；展示名只留词干，完整路径单独留档
+    const std::wstring stem = store::StemOf(presRaw);
+    std::wstring full;
+    if (presRaw.find(L'\\') != std::wstring::npos ||
+        presRaw.find(L'/') != std::wstring::npos ||
+        presRaw.find(L':') != std::wstring::npos)
+        full = presRaw;
+
+    g_sessionDir = store::SessionDir(presRaw, id);
+    g_rec.Start(id, stem.empty() ? L"未命名文稿" : stem, full, w, h, now);
+
+    g_settlePending = true;
+    g_settleAtMs = now + 500.0;    // 进放映后等首页渲染稳定再拍第一张
+    g_lastFrameMs = now;
+    LogLine(L"[session] 开始录制会话 " + g_sessionDir);
+}
+
+static void FinishSession(double now)
+{
+    if (!g_rec.active()) { g_sessionDir.clear(); return; }
+    const std::wstring dir = g_sessionDir;
+    const bool ok = g_rec.Finish(dir, now);
+    LogLine(ok ? (L"[session] 已保存 " + dir) : (L"[session] 保存失败 " + dir));
+    g_sessionDir.clear();
+    g_settlePending = false;
+}
+
+// 抓一张当前放映画面并作为关键帧挂到时间轴。
+// PrintWindow 拍的是 PPT 自己的窗口（不含浮层）；失败时短暂隐藏浮层走屏幕 DC 兜底。
+static void DoCapture(double now)
+{
+    const auto& st = g_probe.State();
+    if (!st.inShow || g_sessionDir.empty()) return;
+
+    RECT rc = st.screenRect;
+    if (rc.right <= rc.left || rc.bottom <= rc.top)
+        rc = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+
+    const int idx = g_rec.AllocFrameIndex();
+    wchar_t name[40];
+    swprintf_s(name, L"\\frames\\f%06d.jpg", idx);
+    const std::wstring path = g_sessionDir + name;
+
+    bool ok = cap::CaptureWindowJpeg(st.screenHwnd, rc, path, 1280);
+    if (!ok) {
+        const bool ovVis = g_visible && g_hwnd && IsWindowVisible(g_hwnd);
+        const bool rwVis = g_rwnd && IsWindowVisible(g_rwnd);
+        if (ovVis) ShowWindow(g_hwnd, SW_HIDE);
+        if (rwVis) ShowWindow(g_rwnd, SW_HIDE);
+        Sleep(70);   // 等 DWM 把浮层隐藏后的画面合成出来
+        ok = cap::CaptureScreenJpeg(rc, path, 1280);
+        if (ovVis) ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+        if (rwVis) ShowWindow(g_rwnd, SW_SHOWNOACTIVATE);
+        LogLine(L"[session] PrintWindow 抓帧失败，改用屏幕兜底");
+    }
+
+    if (ok) {
+        g_rec.AddFrame(st.page, static_cast<long long>(st.slideId), st.click, idx, now);
+        g_lastFrameMs = now;
+    } else {
+        DeleteFileW(path.c_str());
+        LogLine(L"[session] 关键帧抓取失败");
+    }
+}
+
+// 每个探测节拍（250ms）末尾调用：管理会话生命周期、状态事件、防抖截图与定时兜底帧
+static void SessionTick()
+{
+    const auto& st = g_probe.State();
+    const double now = NowMs();
+
+    if (st.inShow) {
+        if (!g_sessPrevInShow) {
+            g_sessPrevInShow = true;
+            g_showSinceMs = now;
+        }
+
+        if (!g_rec.active()) {
+            if (!st.presName.empty()) {
+                StartSession(st.presName, now);
+            } else if (now - g_showSinceMs > 2500.0) {
+                // COM 一直挂不上也能录笔迹与屏幕：用占位文稿名建会话
+                StartSession(L"未命名文稿", now);
+            }
+        }
+
+        if (g_rec.active()) {
+            const bool changed =
+                g_rec.OnState(st.page, static_cast<long long>(st.slideId), st.click, now);
+            if (changed) {
+                // 动画本身有播放时长，等 650ms 让分步画面稳定；连续点击时不断推后（防抖）
+                g_settlePending = true;
+                g_settleAtMs = now + 650.0;
+            }
+
+            if (g_settlePending && now >= g_settleAtMs) {
+                g_settlePending = false;
+                DoCapture(now);
+            } else if (!g_settlePending && now - g_lastFrameMs > 20000.0) {
+                DoCapture(now);   // 自动动画 / 视频等不产生 click 变化时的兜底关键帧
+            }
+        }
+    } else {
+        if (g_rec.active()) FinishSession(now);
+        g_sessPrevInShow = false;
+        g_showSinceMs = 0.0;
+        g_settlePending = false;
+    }
+}
+
 // ---------------------------------------------------------------- 窗口
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -1335,6 +1472,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
 
             SyncOverlayToShow();
+            SessionTick();
         }
         return 0;
 
@@ -1347,6 +1485,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
         for (int i = 1; i <= 9; ++i) UnregisterHotKey(hwnd, i);
+        if (g_rec.active()) FinishSession(NowMs());   // 放映中直接退出也要落会话
         SaveIfDirty();
         LogLine(L"[win] 退出");
         PostQuitMessage(0);

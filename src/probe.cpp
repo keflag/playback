@@ -93,6 +93,34 @@ bool GetInt(IDispatch* d, const wchar_t* name, int* out, VARTYPE* vtOut = nullpt
     return ok;
 }
 
+// 调用无参方法取整数（如 SlideShowView.GetClickIndex）。
+// 这些成员在类型库里是方法（DISPATCH_METHOD），和上面的属性 get 分开走。
+bool CallInt0(IDispatch* d, const wchar_t* name, int* out)
+{
+    if (!d || !out) return false;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    DISPPARAMS dp{};
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT,
+                           DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                           &dp, &v, nullptr, nullptr);
+    bool ok = false;
+    if (SUCCEEDED(hr)) {
+        if (v.vt == VT_I4)       { *out = static_cast<int>(v.lVal);   ok = true; }
+        else if (v.vt == VT_I2)  { *out = static_cast<int>(v.iVal);   ok = true; }
+        else if (v.vt == VT_UI4) { *out = static_cast<int>(v.ulVal);  ok = true; }
+        else if (v.vt == VT_R8)  { *out = static_cast<int>(v.dblVal); ok = true; }
+        else if (v.vt == VT_R4)  { *out = static_cast<int>(v.fltVal); ok = true; }
+    }
+    VariantClear(&v);
+    return ok;
+}
+
 // 取集合项：obj.Item(index)
 bool GetItem(IDispatch* d, int index, IDispatch** out)
 {
@@ -309,6 +337,10 @@ void PptProbe::ReadPage()
                     if (GetInt(slide, L"SlideID", &sid)) m_s.slideId = sid;
                     slide->Release();
                 }
+                // 动画/分步状态：同一页内每点一次鼠标 click 递增，回放才能还原“讲到第几个动画”
+                int click = 0, clickCount = 0;
+                if (CallInt0(view, L"GetClickIndex", &click)) m_s.click = click;
+                if (CallInt0(view, L"GetClickCount", &clickCount)) m_s.clickCount = clickCount;
                 view->Release();
             } else if (s_failLog < 3) {
                 LogLine(L"[probe] SlideShowWindow 上取不到 View");
@@ -366,6 +398,8 @@ void PptProbe::Poll()
         if (m_app) Detach();
         m_s.page = 0;
         m_s.slideId = 0;
+        m_s.click = 0;
+        m_s.clickCount = 0;
         m_s.presName.clear();
         m_s.status = L"未在放映（等待 screenClass…）";
     }
