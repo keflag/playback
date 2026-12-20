@@ -1,0 +1,372 @@
+#include "probe.h"
+
+#include <oleacc.h>
+#include <oleauto.h>
+
+#include <string>
+
+// 只读状态，全部经由 IDispatch 的后期绑定调用。
+// 这里的三层取属性/取整/取项函数，对应 VBScript 里 obj.Prop / obj.Item(i) 的写法。
+namespace {
+
+bool  s_wasShow = false;   // 上一轮是否在放映，只在状态翻转时写日志
+int   s_failLog = 0;       // 失败日志限流，避免每 400ms 刷一条
+int   s_lastPage = -1;     // 上次记录的页码，只在翻页时写日志
+
+// 取对象属性（PROPERTYGET），结果必须是 VT_DISPATCH
+bool GetDisp(IDispatch* d, const wchar_t* name, IDispatch** out)
+{
+    if (!d) return false;
+    *out = nullptr;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    DISPPARAMS dp{};
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET,
+                           &dp, &v, nullptr, nullptr);
+    if (FAILED(hr) || v.vt != VT_DISPATCH || v.pdispVal == nullptr) {
+        VariantClear(&v);
+        return false;
+    }
+    *out = v.pdispVal;   // 引用计数随所有权一起转移给调用方
+    return true;
+}
+
+// 取字符串属性（VT_BSTR）
+bool GetStr(IDispatch* d, const wchar_t* name, std::wstring* out)
+{
+    if (!d || !out) return false;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    DISPPARAMS dp{};
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET,
+                           &dp, &v, nullptr, nullptr);
+    if (FAILED(hr)) {
+        VariantClear(&v);
+        return false;
+    }
+    bool ok = false;
+    if (v.vt == VT_BSTR && v.bstrVal) {
+        *out = v.bstrVal;
+        ok = true;
+    }
+    VariantClear(&v);
+    return ok;
+}
+
+// 取整数属性。PowerPoint 的同类属性会以不同 VT 返回（I4/I2/I1/UI4/R8/R4），得逐个接。
+// vtOut 把真实 VT 带回去，读失败时便于查是哪一种形态出了问题。
+bool GetInt(IDispatch* d, const wchar_t* name, int* out, VARTYPE* vtOut = nullptr)
+{
+    if (!d) return false;
+    if (vtOut) *vtOut = VT_EMPTY;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    DISPPARAMS dp{};
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET,
+                           &dp, &v, nullptr, nullptr);
+    bool ok = false;
+    if (SUCCEEDED(hr)) {
+        if (vtOut) *vtOut = v.vt;
+        if (v.vt == VT_I4)      { *out = static_cast<int>(v.lVal);   ok = true; }
+        else if (v.vt == VT_I2) { *out = static_cast<int>(v.iVal);   ok = true; }
+        else if (v.vt == VT_I1) { *out = static_cast<int>(v.cVal);   ok = true; }
+        else if (v.vt == VT_UI4){ *out = static_cast<int>(v.ulVal);  ok = true; }
+        else if (v.vt == VT_R8) { *out = static_cast<int>(v.dblVal); ok = true; }
+        else if (v.vt == VT_R4) { *out = static_cast<int>(v.fltVal); ok = true; }
+    }
+    VariantClear(&v);
+    return ok;
+}
+
+// 取集合项：obj.Item(index)
+bool GetItem(IDispatch* d, int index, IDispatch** out)
+{
+    if (!d) return false;
+    *out = nullptr;
+    LPOLESTR n = const_cast<LPOLESTR>(L"Item");
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    VARIANT arg;
+    VariantInit(&arg);
+    arg.vt = VT_I4;
+    arg.lVal = index;
+    DISPPARAMS dp{ &arg, nullptr, 1, 0 };
+
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT,
+                           DISPATCH_METHOD | DISPATCH_PROPERTYGET,
+                           &dp, &v, nullptr, nullptr);
+    if (FAILED(hr) || v.vt != VT_DISPATCH || !v.pdispVal) {
+        VariantClear(&v);
+        return false;
+    }
+    *out = v.pdispVal;
+    return true;
+}
+
+// 对象类型名，例如 "Application" / "SlideShowWindow"
+std::wstring TypeNameOf(IDispatch* d)
+{
+    if (!d) return L"?";
+    ITypeInfo* ti = nullptr;
+    if (SUCCEEDED(d->GetTypeInfo(0, LOCALE_USER_DEFAULT, &ti)) && ti) {
+        BSTR name = nullptr;
+        BSTR doc = nullptr;
+        std::wstring r = L"?";
+        if (SUCCEEDED(ti->GetDocumentation(MEMBERID_NIL, &name, &doc, nullptr, nullptr)) && name)
+            r = name;
+        SysFreeString(name);
+        SysFreeString(doc);
+        ti->Release();
+        return r;
+    }
+    return L"?";
+}
+
+// 日志里的 HRESULT 统一写成 0x???????? 形式，方便和文档对照
+std::wstring Hex8(unsigned v)
+{
+    wchar_t b[16] = {};
+    swprintf_s(b, L"%08X", v);
+    return b;
+}
+
+HWND FindTopWindowByClass(const wchar_t* cls)
+{
+    struct Ctx { const wchar_t* cls; HWND found; } ctx{ cls, nullptr };
+
+    ::EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+        Ctx* c = reinterpret_cast<Ctx*>(lp);
+        wchar_t buf[128] = {};
+        if (::GetClassNameW(w, buf, 128) && lstrcmpiW(buf, c->cls) == 0) {
+            c->found = w;
+            return FALSE;   // 找到第一个就停
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.found;
+}
+
+} // namespace
+
+PptProbe::~PptProbe()
+{
+    Detach();
+}
+
+void PptProbe::Detach()
+{
+    if (m_app) {
+        m_app->Release();
+        m_app = nullptr;
+    }
+    m_frame = nullptr;
+}
+
+// 走 ROT 挂到已在运行的 PowerPoint 实例。
+// 这条通道就是 VBScript 里 GetObject(,"PowerPoint.Application") 用的那条，公开且稳定；
+// 实测放映中 AccessibleObjectFromWindow(OBJID_NATIVEOM) 会被 PowerPoint 拒绝（E_FAIL）。
+bool PptProbe::AttachRot()
+{
+    CLSID clsid{};
+    HRESULT hr = ::CLSIDFromProgID(L"PowerPoint.Application", &clsid);
+    if (FAILED(hr)) {
+        LogLine(L"[probe] CLSIDFromProgID 失败 0x" + Hex8(static_cast<unsigned>(hr)));
+        return false;
+    }
+
+    IUnknown* unk = nullptr;
+    hr = ::GetActiveObject(clsid, nullptr, &unk);
+    if (FAILED(hr) || !unk) {
+        LogLine(L"[probe] GetActiveObject 失败 0x" + Hex8(static_cast<unsigned>(hr)));
+        return false;
+    }
+
+    IDispatch* app = nullptr;
+    hr = unk->QueryInterface(IID_IDispatch, reinterpret_cast<void**>(&app));
+    unk->Release();
+    if (FAILED(hr) || !app) {
+        LogLine(L"[probe] QueryInterface(IDispatch) 失败 0x" + Hex8(static_cast<unsigned>(hr)));
+        return false;
+    }
+
+    m_app = app;
+    LogLine(L"[probe] 已通过 ROT 挂上 PowerPoint.Application");
+    return true;
+}
+
+// ROT 走不通时退回 NativeOM：拿放映窗口的可访问对象，再从里面摸到 Application
+void PptProbe::Attach(HWND hint)
+{
+    Detach();
+    s_failLog = 0;
+
+    if (AttachRot()) return;
+
+    HWND cands[4] = {};
+    int n = 0;
+    if (hint)  cands[n++] = hint;
+    if (hint) {
+        HWND owner = ::GetWindow(hint, GW_OWNER);
+        if (owner) cands[n++] = owner;
+    }
+    HWND frame = FindTopWindowByClass(L"PPTFrameClass");
+    if (frame) cands[n++] = frame;
+
+    for (int i = 0; i < n; ++i) {
+        HWND w = cands[i];
+        if (!w) continue;
+
+        IDispatch* d = nullptr;
+        HRESULT hr = ::AccessibleObjectFromWindow(w, static_cast<DWORD>(OBJID_NATIVEOM),
+                                                   IID_IDispatch, reinterpret_cast<void**>(&d));
+        if (FAILED(hr) || !d) {
+            LogLine(L"[probe] NativeOM 失败 hwnd=" + std::to_wstring(reinterpret_cast<UINT_PTR>(w)) +
+                    L" hr=0x" + Hex8(static_cast<unsigned>(hr)));
+            continue;
+        }
+
+        const std::wstring tn = TypeNameOf(d);
+        LogLine(L"[probe] NativeOM 成功，对象类型=" + tn);
+
+        IDispatch* app = nullptr;
+        if (tn == L"Application") {
+            app = d;                        // 拿到的直接就是 Application，接管所有权
+        } else if (GetDisp(d, L"Application", &app)) {
+            d->Release();
+        } else {
+            d->Release();
+            continue;
+        }
+
+        if (app) {
+            m_app = app;
+            m_frame = w;
+            LogLine(L"[probe] 已挂上 PowerPoint.Application");
+            return;
+        }
+    }
+
+    LogLine(L"[probe] 所有候选窗口都挂不上 NativeOM");
+}
+
+// 读当前页码与 SlideID。任何一层取不到就记一条限流日志，不影响下一轮重试。
+void PptProbe::ReadPage()
+{
+    if (!m_app) return;
+
+    IDispatch* pres = nullptr;
+    IDispatch* ssw = nullptr;
+    IDispatch* view = nullptr;
+    int pos = 0;
+    int sid = 0;
+    bool ok = false;
+
+    if (GetDisp(m_app, L"ActivePresentation", &pres) && pres) {
+        if (m_s.presName.empty()) {
+            // 优先 FullName：未保存的文稿 Name 会返回首张幻灯片标题（"第 1 页"），
+            // 拿来当落盘标识会把不同文稿的笔迹混进一个文件
+            std::wstring nm;
+            if (GetStr(pres, L"FullName", &nm) && !nm.empty()) {
+                m_s.presName = nm;
+                LogLine(L"[probe] 演示文稿=" + nm);
+            } else if (GetStr(pres, L"Name", &nm) && !nm.empty()) {
+                m_s.presName = nm;
+                LogLine(L"[probe] 演示文稿(Name)=" + nm);
+            }
+        }
+        if (GetDisp(pres, L"SlideShowWindow", &ssw) && ssw) {
+            if (GetDisp(ssw, L"View", &view) && view) {
+                VARTYPE vt = VT_EMPTY;
+                if (GetInt(view, L"CurrentShowPosition", &pos, &vt)) {
+                    m_s.page = pos;
+                    ok = true;
+                } else if (s_failLog < 6) {
+                    LogLine(L"[probe] CurrentShowPosition 读取失败 vt=" + std::to_wstring(vt));
+                    ++s_failLog;
+                }
+                IDispatch* slide = nullptr;
+                if (GetDisp(view, L"Slide", &slide) && slide) {
+                    if (GetInt(slide, L"SlideID", &sid)) m_s.slideId = sid;
+                    slide->Release();
+                }
+                view->Release();
+            } else if (s_failLog < 3) {
+                LogLine(L"[probe] SlideShowWindow 上取不到 View");
+                ++s_failLog;
+            }
+            ssw->Release();
+        } else if (s_failLog < 3) {
+            LogLine(L"[probe] ActivePresentation 上取不到 SlideShowWindow");
+            ++s_failLog;
+        }
+        pres->Release();
+    } else if (s_failLog < 3) {
+        LogLine(L"[probe] 取不到 ActivePresentation");
+        ++s_failLog;
+    }
+
+    if (ok) {
+        s_failLog = 0;
+        m_s.status = L"放映中：第 " + std::to_wstring(pos) +
+                     L" 页 / SlideID=" + std::to_wstring(m_s.slideId);
+        if (pos != s_lastPage) {
+            s_lastPage = pos;
+            LogLine(L"[probe] 当前页=" + std::to_wstring(pos) +
+                    L"  SlideID=" + std::to_wstring(m_s.slideId));
+        }
+    }
+}
+
+void PptProbe::Poll()
+{
+    HWND h = FindTopWindowByClass(L"screenClass");
+    m_s.screenHwnd = h;
+    m_s.inShow = (h != nullptr);
+
+    if (h) {
+        RECT rc{};
+        if (::GetWindowRect(h, &rc)) m_s.screenRect = rc;
+
+        if (!s_wasShow) {
+            LogLine(L"[probe] 检测到 screenClass，进入放映");
+            s_wasShow = true;
+            if (!m_app) Attach(h);          // 刚进放映立刻挂一次
+        } else if (!m_app) {
+            // 挂不上就每 ~2s 重试一次（Poll 本身 400ms 一跳），别把日志刷满
+            static int s_tick = 0;
+            if (++s_tick % 5 == 0) Attach(h);
+        }
+        ReadPage();
+    } else {
+        if (s_wasShow) {
+            LogLine(L"[probe] screenClass 消失，退出放映");
+            s_wasShow = false;
+        }
+        s_lastPage = -1;
+        if (m_app) Detach();
+        m_s.page = 0;
+        m_s.slideId = 0;
+        m_s.presName.clear();
+        m_s.status = L"未在放映（等待 screenClass…）";
+    }
+}
