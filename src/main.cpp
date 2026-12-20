@@ -1685,8 +1685,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (hit) { OnToolbar(hit); Render(); return 0; }
 
-        // 点到空白画布：先收起弹出面板，再开始书写
-        g_panel = 0;
+        // 面板打开时，第一下点空白只负责收起面板，避免误落一个墨点
+        if (g_panel != 0) { g_panel = 0; Render(); return 0; }
 
         POINTER_INPUT_TYPE t = PT_MOUSE;
         if (!GetPointerType(pid, &t)) return 0;
@@ -1771,7 +1771,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (hit) { OnToolbar(hit); Render(); return 0; }
 
-        g_panel = 0;   // 点空白画布收起弹出面板
+        // 面板打开时，第一下点空白只收起面板、不开始书写（否则会留下一个点）
+        if (g_panel != 0) { g_panel = 0; Render(); return 0; }
 
         const PenMode mouseMode = g_eraserTool
             ? PenMode::Eraser
