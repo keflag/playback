@@ -32,6 +32,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -128,6 +129,14 @@ static ComPtr<IWICImagingFactory>   g_wic;     // 加载 icons\*.png
 
 static InkBook                                  g_ink;    // 已抬笔的笔迹，按页存
 static std::unordered_map<UINT32, Stroke>       g_live;   // 正在写的笔，一个指针一条，抬笔后并入页面
+
+// 面板（笔/橡皮设置）打开时在画布按下：先“武装”一笔而不立即落墨。
+// 纯点击抬起 = 仅收起面板、不留墨点；一旦移动超过阈值，就在最初按下的位置起笔，
+// 避免“第一次按下拖动被当成点空白收面板整段吞掉，必须再点一下才能擦/写”。
+static bool   g_arm = false;
+static UINT32 g_armPid = 0;
+static float  g_armX = 0.f, g_armY = 0.f, g_armPressure = 1.f;
+static const float kArmSlopPx = 5.f;
 static PptProbe                                 g_probe;
 static double                                   g_tick0 = 0;   // 会话零点，笔迹时间戳都以它为准
 
@@ -1027,6 +1036,64 @@ static void AppendHistory(UINT32 pid, POINTER_INPUT_TYPE t, Stroke* s)
     }
 }
 
+// 鼠标通道补点：UI 线程繁忙时 WM_MOUSEMOVE 会被系统合并，快速书写只剩稀疏两点、
+// 曲线被拉成直线。GetMouseMovePointsEx 可取回系统保留的最近最多 64 个鼠标坐标。
+// 以“本笔最后一个已记录点”为锚点，只追加它之后的新点；锚点丢失或调用失败就返回 false，
+// 由调用方回退到只加当前点，绝不把按下前的悬停点等旧坐标混进笔画。
+static bool AppendMouseHistory(HWND hwnd, Stroke& s, int clientX, int clientY)
+{
+    if (s.pts.empty()) return false;
+
+    POINT cur{ clientX, clientY };
+    if (!ClientToScreen(hwnd, &cur)) return false;
+
+    MOUSEMOVEPOINT in{};
+    in.x = cur.x & 0x0000FFFF;   // 多显示器负坐标按文档先掩成 16 位再传入
+    in.y = cur.y & 0x0000FFFF;
+
+    MOUSEMOVEPOINT buf[64]{};
+    const int got = GetMouseMovePointsEx(sizeof(MOUSEMOVEPOINT), &in, buf, 64,
+                                        GMMP_USE_DISPLAY_POINTS);
+    if (got <= 0) return false;
+
+    // 返回顺序在不同资料上表述不一，统一按时间戳升序（同时间再按坐标）排序后使用
+    std::sort(buf, buf + got, [](const MOUSEMOVEPOINT& a, const MOUSEMOVEPOINT& b) {
+        if (a.time != b.time) return a.time < b.time;
+        if (a.x != b.x) return a.x < b.x;
+        return a.y < b.y;
+    });
+
+    // 客户区 (0,0) 的屏幕原点；历史点是屏幕坐标，减掉它得到与 lParam 一致的客户坐标
+    POINT origin{ 0, 0 };
+    if (!ClientToScreen(hwnd, &origin)) return false;
+
+    auto toClientX = [&](int v) -> float {
+        if (v > 32767) v -= 65536;   // 多屏负坐标的符号扩展
+        return static_cast<float>(v - origin.x);
+    };
+    auto toClientY = [&](int v) -> float {
+        if (v > 32767) v -= 65536;
+        return static_cast<float>(v - origin.y);
+    };
+
+    // 锚点 = 历史中最后一个与本笔末点重合（1.5px 容差）的位置；只接受它之后的点
+    const Sample& tail = s.pts.back();
+    int anchor = -1;
+    for (int i = 0; i < got; ++i) {
+        const float hx = toClientX(buf[i].x);
+        const float hy = toClientY(buf[i].y);
+        if (fabsf(hx - tail.x) <= 1.5f && fabsf(hy - tail.y) <= 1.5f) anchor = i;
+    }
+    if (anchor < 0) return false;   // 长笔画超出 64 点历史等：保守回退，避免插入旧点折返
+
+    for (int i = anchor + 1; i < got; ++i)
+        PushSample(s, toClientX(buf[i].x), toClientY(buf[i].y), 1.f);
+
+    // 保证当前消息的 lParam 点一定进入（历史缺最后一点时也不丢），重复点由 PushSample 去重
+    PushSample(s, static_cast<float>(clientX), static_cast<float>(clientY), 1.f);
+    return true;
+}
+
 // 线宽与输入设备、书写速度都无关：只看用户选的软笔/硬笔。
 // 一体机上那支笔的压力曲线各家不同，接进来只会退化成等宽线。
 static PenMode ModeFor(POINTER_INPUT_TYPE, UINT32)
@@ -1126,39 +1193,73 @@ static ComPtr<ID2D1Geometry> BoolGeom(ID2D1Geometry* a, ID2D1Geometry* b,
     return CombineGeom(g_d2d.Get(), a, b, mode);
 }
 
-// 绘制当前页全部已提交笔迹 + 正在写的笔；存在橡皮擦时走“反向累积擦除掩码 + 正向绘制”，
-// 保证时序正确：后写的橡皮擦只擦它之前（含正在拖的最新橡皮对全部已提交笔迹）的墨迹，
-// 之后新写的字不会被早先的橡皮误擦。
-static void DrawLiveInk(std::vector<Stroke>& strokes)
+// 已提交笔迹“擦除后场景”的几何缓存。橡皮布尔很贵，而已提交笔迹只在新增/撤销/重做/清页/
+// 切页/读档时才变；因此把“已提交橡皮对已提交笔”的 EXCLUDE 结果缓存，只在签名变化时重建。
+// 拖动中的活动橡皮每帧只在该缓存上再减当前走廊，并用包围盒跳过根本不相交的笔。
+static std::vector<ComPtr<ID2D1Geometry>> g_sceneVis;
+static long long          g_scenePage = 0;
+static size_t             g_sceneCount = static_cast<size_t>(-1);
+static unsigned long long g_sceneHash = 0;
+
+static unsigned int FloatBits(float f)
 {
-    ComPtr<ID2D1Geometry> liveMask;
-    std::vector<Stroke*> livePens;
-    for (auto& kv : g_live) {
-        Stroke& ls = kv.second;
-        if (ls.mode == PenMode::Eraser) {
-            if (ID2D1Geometry* eg = EraserCorridor(ls))
-                liveMask = BoolGeom(liveMask.Get(), eg, D2D1_COMBINE_MODE_UNION);
-        } else {
-            livePens.push_back(&ls);
+    unsigned int u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+// 笔迹集合的廉价内容签名：提交后的 Stroke 不可变，这里把类型/点数/线宽以及每个采样的
+// 坐标与时间戳都混入（BuildFreehand 会按 t 算速度与收锋，t 也决定几何），读档换成同页数
+// 的另一套笔迹、甚至跨课件 slideId 撞号都能识别。每帧 O(总点数) 的浮点读取，远便宜于布尔。
+static unsigned long long SceneSignature(const std::vector<Stroke>& v, long long page)
+{
+    unsigned long long h = static_cast<unsigned long long>(page) * 1000003ULL
+                         + 0x9e3779b97f4a7c15ULL;
+    auto mix = [&h](unsigned long long x) {
+        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(v.size());
+    for (const Stroke& s : v) {
+        mix(static_cast<unsigned long long>(s.mode));
+        mix(s.pts.size());
+        mix(FloatBits(s.base));
+        for (const Sample& q : s.pts) {
+            mix(FloatBits(q.x));
+            mix(FloatBits(q.y));
+            mix(FloatBits(q.t));
         }
     }
+    return h;
+}
 
-    bool hasEraser = (liveMask != nullptr);
-    for (auto& s : strokes)
-        if (s.mode == PenMode::Eraser) { hasEraser = true; break; }
-
-    // 没有任何橡皮擦时严格走原路径，老笔迹的观感与性能完全不变
-    if (!hasEraser) {
-        for (auto& s : strokes) DrawStroke(s, -1);
-        for (auto& kv : g_live) DrawStroke(kv.second, -1, true);
-        return;
+// 一笔笔迹覆盖范围的宽松包围盒（含线宽与端帽余量），用于橡皮局部擦除时做不相交剔除
+static bool StrokeBounds(const Stroke& s, D2D1_RECT_F& b)
+{
+    if (s.pts.empty()) return false;
+    float minX = s.pts[0].x, maxX = minX, minY = s.pts[0].y, maxY = minY;
+    for (const Sample& q : s.pts) {
+        if (q.x < minX) minX = q.x;
+        if (q.x > maxX) maxX = q.x;
+        if (q.y < minY) minY = q.y;
+        if (q.y > maxY) maxY = q.y;
     }
+    const float pad = s.base * 0.75f + 3.f;
+    b = D2D1::RectF(minX - pad, minY - pad, maxX + pad, maxY + pad);
+    return true;
+}
 
+static bool RectIntersects(const D2D1_RECT_F& a, const D2D1_RECT_F& b)
+{
+    return !(a.right < b.left || b.right < a.left ||
+             a.bottom < b.top || b.bottom < a.top);
+}
+
+// 依据当前已提交笔迹重建缓存：反向累积已提交橡皮掩码，对每支普通笔做一次 EXCLUDE。
+static void RebuildCommittedScene(std::vector<Stroke>& strokes)
+{
     const size_t n = strokes.size();
-    std::vector<ComPtr<ID2D1Geometry>> vis(n);
-
-    // 反向：从最新到最早，遇到橡皮就并入掩码，普通笔用“自身轮廓 - 当前掩码”
-    ComPtr<ID2D1Geometry> mask = liveMask;
+    g_sceneVis.assign(n, nullptr);
+    ComPtr<ID2D1Geometry> mask;
     for (size_t k = n; k-- > 0;) {
         Stroke& s = strokes[k];
         if (s.mode == PenMode::Eraser) {
@@ -1167,25 +1268,91 @@ static void DrawLiveInk(std::vector<Stroke>& strokes)
         } else {
             ComPtr<ID2D1Geometry> cover = PenCoverGeometry(s);
             if (mask && cover)
-                vis[k] = BoolGeom(cover.Get(), mask.Get(), D2D1_COMBINE_MODE_EXCLUDE);
+                g_sceneVis[k] = BoolGeom(cover.Get(), mask.Get(), D2D1_COMBINE_MODE_EXCLUDE);
             else
-                vis[k] = cover;
+                g_sceneVis[k] = cover;
+        }
+    }
+}
+
+// 绘制当前页全部已提交笔迹 + 正在写的笔。时序：后写的橡皮只擦它之前的墨迹；
+// 活动橡皮（尚未抬笔）视为最新一笔，作用于全部已提交笔；活动笔直接画在最上层。
+static void DrawLiveInk(std::vector<Stroke>& strokes, long long pageKey)
+{
+    // 1) 汇总活动橡皮走廊（多点同时可能有多条）与活动笔
+    ComPtr<ID2D1Geometry> liveMask;
+    std::vector<Stroke*> livePens;
+    bool haveLiveBox = false;
+    D2D1_RECT_F liveBox = D2D1::RectF(0, 0, 0, 0);
+    for (auto& kv : g_live) {
+        Stroke& ls = kv.second;
+        if (ls.mode == PenMode::Eraser) {
+            if (ID2D1Geometry* eg = EraserCorridor(ls))
+                liveMask = BoolGeom(liveMask.Get(), eg, D2D1_COMBINE_MODE_UNION);
+            D2D1_RECT_F b;
+            if (StrokeBounds(ls, b)) {
+                if (!haveLiveBox) {
+                    liveBox = b;
+                    haveLiveBox = true;
+                } else {
+                    liveBox.left   = (std::min)(liveBox.left, b.left);
+                    liveBox.top    = (std::min)(liveBox.top, b.top);
+                    liveBox.right  = (std::max)(liveBox.right, b.right);
+                    liveBox.bottom = (std::max)(liveBox.bottom, b.bottom);
+                }
+            }
+        } else {
+            livePens.push_back(&ls);
         }
     }
 
-    // 正向绘制，保持笔画原本的上下叠放顺序
+    const size_t n = strokes.size();
+
+    // 2) 已提交场景缓存：签名不变就复用上一帧的几何布尔结果
+    const unsigned long long sig = SceneSignature(strokes, pageKey);
+    if (g_scenePage != pageKey || g_sceneCount != n || g_sceneHash != sig ||
+        g_sceneVis.size() != n) {
+        RebuildCommittedScene(strokes);
+        g_scenePage = pageKey;
+        g_sceneCount = n;
+        g_sceneHash = sig;
+    }
+
+    // 3) 没有活动橡皮：直接正向填充缓存几何（从无橡皮的页，缓存即原始笔轮廓，零额外布尔）
+    if (!liveMask) {
+        for (size_t k = 0; k < n; ++k) {
+            if (!g_sceneVis[k]) continue;
+            g_brush->SetColor(strokes[k].color);
+            g_dc->FillGeometry(g_sceneVis[k].Get(), g_brush.Get());
+        }
+        for (Stroke* p : livePens) DrawStroke(*p, -1, true);
+        return;
+    }
+
+    // 4) 正在拖橡皮：在“已提交擦除结果”上再减当前活动走廊；包围盒不相交的笔直接用缓存
     for (size_t k = 0; k < n; ++k) {
-        if (!vis[k]) continue;
-        g_brush->SetColor(strokes[k].color);
-        g_dc->FillGeometry(vis[k].Get(), g_brush.Get());
+        ComPtr<ID2D1Geometry> base = g_sceneVis[k];
+        if (!base) continue;   // 已提交橡皮本身不填色
+        const Stroke& s = strokes[k];
+
+        bool hit = true;
+        D2D1_RECT_F pb;
+        if (StrokeBounds(s, pb) && haveLiveBox) hit = RectIntersects(pb, liveBox);
+
+        ComPtr<ID2D1Geometry> cur = base;
+        if (hit) {
+            if (ComPtr<ID2D1Geometry> cut =
+                    BoolGeom(base.Get(), liveMask.Get(), D2D1_COMBINE_MODE_EXCLUDE))
+                cur = cut;
+        }
+        g_brush->SetColor(s.color);
+        g_dc->FillGeometry(cur.Get(), g_brush.Get());
     }
     for (Stroke* p : livePens) DrawStroke(*p, -1, true);
 
-    // 拖动中的橡皮描一圈作用范围，抬笔后橡皮本身不留任何痕迹
-    if (liveMask) {
-        g_brush->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.9f));
-        g_dc->DrawGeometry(liveMask.Get(), g_brush.Get(), 1.5f);
-    }
+    // 刻意不再给整条活动橡皮走廊描白边：旧实现对不断增长且反复折返的加宽走廊做白色
+    // DrawGeometry，自交轮廓会变成一大团白色线框/毛刺，深色背景上尤其明显，看起来就是
+    // “来回擦几次就越来越重的白色残影”。橡皮位置与粗细改由 DrawEraserCursor 的圆环表达。
 }
 
 // 渲染节流：Present 会阻塞等合成器取帧，若每个输入消息都同步整帧重绘，
@@ -1223,7 +1390,7 @@ static void Render()
         const long long key = PageKey();
         auto& strokes = g_ink.Page(key).strokes;
 
-        DrawLiveInk(strokes);
+        DrawLiveInk(strokes, key);
 
         LayoutChrome();
         DrawEraserCursor();
@@ -2095,8 +2262,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (hit) { OnToolbar(hit); Render(); return 0; }
 
-        // 面板打开时，第一下点空白只负责收起面板，避免误落一个墨点
-        if (g_panel != 0) { g_panel = 0; Render(); return 0; }
+        // 面板打开时在画布按下：先收起面板并“武装”这笔；纯点击抬起不留点，移动越过阈值
+        // 才在最初按下的位置起笔，避免第一次按下直接拖动被“点空白收面板”整段吞掉。
+        if (g_panel != 0) {
+            g_panel = 0;
+            g_arm = true;
+            g_armPid = pid;
+            g_armX = static_cast<float>(cx);
+            g_armY = static_cast<float>(cy);
+            g_armPressure = 1.f;
+            Render();
+            return 0;
+        }
+        g_arm = false;   // 面板已关时的全新按下，作废可能残留的武装态
 
         POINTER_INPUT_TYPE t = PT_MOUSE;
         if (!GetPointerType(pid, &t)) return 0;
@@ -2126,6 +2304,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
+        // 面板收起后的武装手势：移动越过阈值才在最初按下点补起这笔，随后走正常历史合并
+        if (g_arm && g_armPid == pid) {
+            const float adx = g_hx - g_armX, ady = g_hy - g_armY;
+            if (adx * adx + ady * ady < kArmSlopPx * kArmSlopPx) return 0;
+            POINTER_INPUT_TYPE at = PT_MOUSE;
+            GetPointerType(pid, &at);
+            BeginStroke(pid, ModeFor(at, pid), g_armX, g_armY, g_armPressure);
+            g_arm = false;
+        }
+
         auto it = g_live.find(pid);
         if (it == g_live.end()) return 0;
         POINTER_INPUT_TYPE t = PT_MOUSE;
@@ -2147,6 +2335,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             SliderEnd(pid);
             Render();
+            return 0;
+        }
+
+        // 武装手势抬手（或捕获丢失）：未形成拖动就只当一次收面板的点击，不留笔迹
+        if (g_arm && g_armPid == pid) {
+            g_arm = false;
             return 0;
         }
 
@@ -2181,8 +2375,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (hit) { OnToolbar(hit); Render(); return 0; }
 
-        // 面板打开时，第一下点空白只收起面板、不开始书写（否则会留下一个点）
-        if (g_panel != 0) { g_panel = 0; Render(); return 0; }
+        // 面板打开时在画布按下：先收起面板并武装这笔；纯点击抬起不留点，按住直接拖动则
+        // 立即在原点起擦/起写，不再吞掉第一次拖动（旧逻辑必须先点一下收面板才能拖）。
+        if (g_panel != 0) {
+            g_panel = 0;
+            g_arm = true;
+            g_armPid = 0xFFFFFFFFu;
+            g_armX = static_cast<float>(pt.x);
+            g_armY = static_cast<float>(pt.y);
+            g_armPressure = 1.f;
+            SetCapture(hwnd);   // 与正常落笔一致，按住后移出客户区也能收到 move/up
+            Render();
+            return 0;
+        }
+        g_arm = false;   // 面板已关时的全新按下，作废残留武装态
 
         const PenMode mouseMode = g_eraserTool
             ? PenMode::Eraser
@@ -2206,11 +2412,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             Render();
             return 0;
         }
+        // 武装手势：移动越过阈值就在最初按下点起笔，随后落入下面的正常移动采样
+        if (g_arm && g_armPid == 0xFFFFFFFFu && (wParam & MK_LBUTTON)) {
+            const float adx = g_hx - g_armX, ady = g_hy - g_armY;
+            if (adx * adx + ady * ady < kArmSlopPx * kArmSlopPx) return 0;
+            const PenMode armMode = g_eraserTool
+                ? PenMode::Eraser
+                : (g_penModeIdx == 1 ? PenMode::Hard : PenMode::Pseudo);
+            BeginStroke(0xFFFFFFFFu, armMode, g_armX, g_armY, 1.f);
+            g_arm = false;
+        }
+
         if (!g_live.empty() && (wParam & MK_LBUTTON)) {
             auto it = g_live.find(0xFFFFFFFFu);
             if (it != g_live.end()) {
                 POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                PushSample(it->second, static_cast<float>(pt.x), static_cast<float>(pt.y), 1.f);
+                // 优先补回系统合并掉的鼠标历史点（快写不拉直）；失败则只加当前点
+                if (!AppendMouseHistory(hwnd, it->second, pt.x, pt.y))
+                    PushSample(it->second, static_cast<float>(pt.x), static_cast<float>(pt.y), 1.f);
                 Render();
             }
             return 0;
@@ -2225,6 +2444,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             SliderEnd(0xFFFFFFFFu);
             ReleaseCapture();
             Render();
+            return 0;
+        }
+        // 武装手势的单击抬手：只收起面板，不产生墨点/橡皮动作
+        if (g_arm && g_armPid == 0xFFFFFFFFu) {
+            g_arm = false;
+            ReleaseCapture();
             return 0;
         }
         if (g_live.find(0xFFFFFFFFu) != g_live.end()) {
