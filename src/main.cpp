@@ -1065,6 +1065,9 @@ static void UnregisterEditHotkeys()
 static void SyncOverlayToShow()
 {
     const auto& st = g_probe.State();
+    // 上一次已绘制到屏幕上的页 key（SlideID 优先）。键盘/翻页笔翻页不会产生指针
+    // 消息，若不主动检测变化并置脏，按需渲染的浮层会一直停在旧页画面与旧页码。
+    static long long s_viewKey = 0;
 
     if (st.inShow) {
         RECT want = st.screenRect;
@@ -1107,9 +1110,15 @@ static void SyncOverlayToShow()
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
 
-        if (frameNeeded) {
+        // 页码/SlideID 变化（键盘方向键、翻页笔、在 PPT 上点翻页）同样必须立即重绘：
+        // 本窗是按需渲染，不主动置脏就会一直显示旧页笔迹与旧页码，直到下一次指针输入。
+        const long long keyNow = PageKey();
+        const bool pageChanged = (keyNow != s_viewKey);
+        s_viewKey = keyNow;
+
+        if (frameNeeded || pageChanged) {
             g_pendingRender = true;
-            Render();   // 立即出首帧；若被 10ms 节流挡下，16ms 渲染定时器会凭 pending 补帧
+            Render();   // 立即出帧；若被 10ms 节流挡下，16ms 渲染定时器会凭 pending 补帧
         }
     } else {
         if (g_visible) {
@@ -1127,6 +1136,7 @@ static void SyncOverlayToShow()
             g_live.clear();
             ShowWindow(g_hwnd, SW_HIDE);
             g_visible = false;
+            s_viewKey = 0;
             LogLine(L"[win] 退出放映，浮层隐藏");
         }
     }
