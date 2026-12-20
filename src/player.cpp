@@ -119,6 +119,24 @@ struct PlayerState
     ComPtr<ID2D1Bitmap> frameBmp;
 
     bool dragging = false;
+
+    // 真全屏（无边框弹出窗覆盖整个显示器）。进入前保存样式与窗口位置，退出还原。
+    bool fullscreen = false;
+    LONG savedStyle = 0;
+    WINDOWPLACEMENT savedWp{};
+};
+
+// 一帧内所有可点区域的统一几何描述，绘制与命中测试共用同一份布局，避免错位
+struct PlayerGeom
+{
+    D2D1_RECT_F video{};
+    D2D1_RECT_F bar{};
+    D2D1_RECT_F btnPlay{};
+    D2D1_RECT_F btnAgain{};
+    D2D1_RECT_F btnSpeed{};
+    D2D1_RECT_F btnFs{};
+    D2D1_RECT_F track{};
+    D2D1_RECT_F timeRc{};
 };
 
 const wchar_t* kSpeedLabel[] = { L"1×", L"2×", L"4×", L"8×" };
@@ -207,32 +225,77 @@ void DrawPlayerStroke(PlayerState* st, Stroke& s, double localT)
     if (s.geo) { br->SetColor(s.color); rt->FillGeometry(s.geo.Get(), br); }
 }
 
-void PlayerLayout(HWND h, PlayerState* st,
-                  D2D1_RECT_F& video, D2D1_RECT_F& btnPlay, D2D1_RECT_F& btnAgain,
-                  D2D1_RECT_F& btnSpeed, D2D1_RECT_F& track, D2D1_RECT_F& timeRc)
+// 视频按比例铺满整个客户区（四周仅留窄边），控制条作为半透明胶囊悬浮在画面底部
+// 之上，不再单独占一条布局高度——最大化/全屏时同理，控件始终浮在批注回放上面。
+void PlayerLayout(HWND h, PlayerState* st, PlayerGeom& g)
 {
     RECT cr{};
     GetClientRect(h, &cr);
     const float W = static_cast<float>(cr.right);
     const float H = static_cast<float>(cr.bottom);
-    const float barH = 64.f;
 
     const float W0 = st->ses.h.screenW > 0 ? static_cast<float>(st->ses.h.screenW) : 1920.f;
     const float H0 = st->ses.h.screenH > 0 ? static_cast<float>(st->ses.h.screenH) : 1080.f;
-    const float top = 8.f, bottom = barH + 8.f;
-    const float availW = W - 24.f;
-    const float availH = H - top - bottom;
+
+    const float margin = 10.f;
+    const float availW = std::max(1.f, W - margin * 2.f);
+    const float availH = std::max(1.f, H - margin * 2.f);
     const float sc = std::min(availW / W0, availH / H0);
     const float vw = W0 * sc, vh = H0 * sc;
-    video = Rc((W - vw) * 0.5f, top + (availH - vh) * 0.5f,
-               (W + vw) * 0.5f, top + (availH - vh) * 0.5f + vh);
+    g.video = Rc((W - vw) * 0.5f, (H - vh) * 0.5f,
+                 (W + vw) * 0.5f, (H + vh) * 0.5f);
 
-    const float by0 = H - barH + 12.f, by1 = H - 12.f;
-    btnPlay  = Rc(16.f, by0, 92.f, by1);
-    btnAgain = Rc(100.f, by0, 168.f, by1);
-    btnSpeed = Rc(176.f, by0, 236.f, by1);
-    track    = Rc(252.f, H - 38.f, W - 168.f, H - 26.f);
-    timeRc   = Rc(W - 160.f, by0, W - 16.f, by1);
+    // 悬浮控制胶囊：水平居中、距底 14px，宽度随窗口伸缩但封顶 760
+    const float barH = 52.f;
+    const float barW = std::min(760.f, std::max(360.f, W - 28.f));
+    g.bar = Rc((W - barW) * 0.5f, H - barH - 14.f,
+               (W + barW) * 0.5f, H - 14.f);
+
+    const float pad = 14.f, gap = 10.f, bh = 34.f;
+    const float by0 = g.bar.top + (barH - bh) * 0.5f;
+    const float by1 = by0 + bh;
+
+    float x = g.bar.left + pad;
+    g.btnPlay  = Rc(x, by0, x + 64.f, by1); x += 64.f + gap;
+    g.btnAgain = Rc(x, by0, x + 54.f, by1); x += 54.f + gap;
+    g.btnSpeed = Rc(x, by0, x + 54.f, by1); x += 54.f + gap;
+
+    g.btnFs   = Rc(g.bar.right - pad - 76.f, by0, g.bar.right - pad, by1);
+    g.timeRc  = Rc(g.btnFs.left - gap - 104.f, by0, g.btnFs.left - gap, by1);
+    g.track   = Rc(x, g.bar.top + barH * 0.5f - 5.f,
+                   g.timeRc.left - gap, g.bar.top + barH * 0.5f + 5.f);
+}
+
+// 无边框全屏弹出窗覆盖当前显示器；再次调用还原进入前的样式与窗口位置。
+void ToggleFullscreen(HWND h, PlayerState* st)
+{
+    if (!st) return;
+
+    if (!st->fullscreen) {
+        st->savedStyle = GetWindowLongW(h, GWL_STYLE);
+        st->savedWp.length = sizeof(st->savedWp);
+        GetWindowPlacement(h, &st->savedWp);
+
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(mon, &mi);
+
+        SetWindowLongW(h, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(h, HWND_TOPMOST,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        st->fullscreen = true;
+    } else {
+        SetWindowLongW(h, GWL_STYLE, st->savedStyle);
+        SetWindowPlacement(h, &st->savedWp);
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        st->fullscreen = false;
+    }
+    InvalidateRect(h, nullptr, FALSE);
 }
 
 bool Hit(const D2D1_RECT_F& r, int x, int y)
@@ -258,8 +321,15 @@ void RenderPlayer(HWND h)
     auto* st = reinterpret_cast<PlayerState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (!st || !st->rt) return;
 
-    D2D1_RECT_F video, bp, ba, bs, track, timeRc;
-    PlayerLayout(h, st, video, bp, ba, bs, track, timeRc);
+    PlayerGeom g;
+    PlayerLayout(h, st, g);
+    const D2D1_RECT_F& video = g.video;
+    const D2D1_RECT_F& bp = g.btnPlay;
+    const D2D1_RECT_F& ba = g.btnAgain;
+    const D2D1_RECT_F& bs = g.btnSpeed;
+    const D2D1_RECT_F& bf = g.btnFs;
+    const D2D1_RECT_F& track = g.track;
+    const D2D1_RECT_F& timeRc = g.timeRc;
 
     st->rt->BeginDraw();
     st->rt->Clear(D2D1::ColorF(0.055f, 0.055f, 0.07f, 1.f));
@@ -309,12 +379,11 @@ void RenderPlayer(HWND h)
     FillRound(st, chipR, D2D1::ColorF(0, 0, 0, 0.55f), 8.f);
     DrawText(st, chip, chipR, D2D1::ColorF(1, 1, 1, 0.95f), st->tfSm.Get());
 
-    // ---- 底部控制条
-    RECT cr{};
-    GetClientRect(h, &cr);
-    const float H = static_cast<float>(cr.bottom);
-    FillRound(st, Rc(0, H - 64.f, static_cast<float>(cr.right), H),
-              D2D1::ColorF(0.09f, 0.09f, 0.11f, 1.f), 0.f);
+    // ---- 悬浮控制条：半透明胶囊浮在画面/批注之上，不挤占视频布局
+    FillRound(st, g.bar, D2D1::ColorF(0.06f, 0.06f, 0.08f, 0.72f), 14.f);
+    st->brush->SetColor(D2D1::ColorF(1, 1, 1, 0.16f));
+    st->rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(g.bar, 14.f, 14.f), st->brush.Get(), 1.f);
 
     const bool playing = st->playing;
     FillRound(st, bp, D2D1::ColorF(1, 1, 1, playing ? 0.22f : 0.12f), 8.f);
@@ -325,6 +394,10 @@ void RenderPlayer(HWND h)
 
     FillRound(st, bs, D2D1::ColorF(1, 1, 1, 0.12f), 8.f);
     DrawText(st, kSpeedLabel[st->speedIdx], bs, D2D1::ColorF(1, 1, 1, 0.95f), st->tf.Get());
+
+    FillRound(st, bf, D2D1::ColorF(1, 1, 1, st->fullscreen ? 0.22f : 0.12f), 8.f);
+    DrawText(st, st->fullscreen ? L"退出全屏" : L"全屏", bf,
+             D2D1::ColorF(1, 1, 1, 0.95f), st->tfSm.Get());
 
     // 进度槽 + 已播放段
     FillRound(st, track, D2D1::ColorF(1, 1, 1, 0.18f), 6.f);
@@ -425,8 +498,13 @@ LRESULT CALLBACK PlayerWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: {
         if (!st) return 0;
         const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-        D2D1_RECT_F video, bp, ba, bs, track, timeRc;
-        PlayerLayout(h, st, video, bp, ba, bs, track, timeRc);
+        PlayerGeom g;
+        PlayerLayout(h, st, g);
+        const D2D1_RECT_F& bp = g.btnPlay;
+        const D2D1_RECT_F& ba = g.btnAgain;
+        const D2D1_RECT_F& bs = g.btnSpeed;
+        const D2D1_RECT_F& bf = g.btnFs;
+        const D2D1_RECT_F& track = g.track;
 
         if (Hit(bp, x, y)) {
             if (!st->playing && st->pos >= st->dur - 1.0) st->pos = 0.0;
@@ -447,6 +525,10 @@ LRESULT CALLBACK PlayerWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
+        if (Hit(bf, x, y)) {
+            ToggleFullscreen(h, st);
+            return 0;
+        }
         if (Hit(track, x, y)) {
             st->dragging = true;
             SetCapture(h);
@@ -457,12 +539,22 @@ LRESULT CALLBACK PlayerWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_LBUTTONDBLCLK: {
+        // 双击画面（避开悬浮控制条）切换全屏，符合常见播放器习惯
+        if (!st) break;
+        const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        PlayerGeom g;
+        PlayerLayout(h, st, g);
+        if (!Hit(g.bar, x, y) && Hit(g.video, x, y)) ToggleFullscreen(h, st);
+        return 0;
+    }
+
     case WM_MOUSEMOVE:
         if (st && st->dragging) {
-            D2D1_RECT_F video, bp, ba, bs, track, timeRc;
-            PlayerLayout(h, st, video, bp, ba, bs, track, timeRc);
+            PlayerGeom g;
+            PlayerLayout(h, st, g);
             const int x = GET_X_LPARAM(lp);
-            SeekFromX(st, track, x);
+            SeekFromX(st, g.track, x);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
@@ -483,6 +575,8 @@ LRESULT CALLBACK PlayerWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
+        if (st && wp == VK_F11) { ToggleFullscreen(h, st); return 0; }
+        if (st && wp == VK_ESCAPE && st->fullscreen) { ToggleFullscreen(h, st); return 0; }
         break;
 
     case WM_PAINT: {
@@ -695,7 +789,8 @@ void RegisterPlayerClasses(HINSTANCE hInst)
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    // CS_DBLCLKS：回放窗双击画面切换全屏；选择器复用同一类样式也无副作用
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 
