@@ -92,6 +92,8 @@ static void LogF(const wchar_t* fmt, ...)
 
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hwnd = nullptr;
+static HHOOK g_kbHook = nullptr;      // 书写中拦截翻页键（WH_KEYBOARD_LL）
+static HHOOK g_mouseHook = nullptr;   // 书写中拦截滚轮/侧键翻页（WH_MOUSE_LL）
 static UINT g_w = 0, g_h = 0;
 static int  g_winX = 0, g_winY = 0;   // 浮层原点：指针消息给的是屏幕坐标，减掉才是笔迹坐标
 
@@ -541,6 +543,7 @@ static Stroke* BeginStroke(UINT32 pid, PenMode mode, float x, float y, float pre
     s.base = g_widthPx;
     s.t0 = static_cast<float>(NowMs());
     s.tEnd = s.t0;
+    s.pageKey = PageKey();   // 钉住起笔页：即便书写中途被外部翻页，抬笔也提交回这一页
 
     Stroke& ref = g_live[pid];
     ref = std::move(s);
@@ -566,9 +569,11 @@ static void EndStroke(UINT32 pid)
              pid, static_cast<int>(s.pts.size()), s.tEnd - s.t0, x0, y0, x1, y1);
 
         s.geoDirty = true;
+        // 提交到“起笔时”的页，而不是抬笔瞬间的当前页，防止中途翻页把笔画记到别页
+        const long long commitKey = (s.pageKey != 0) ? s.pageKey : PageKey();
         // 会话录制要在 move 进 InkBook 之前复制一份（Recorder 内部会换算会话时间）
         if (g_rec.active()) g_rec.AddStroke(s);
-        g_ink.AddStroke(PageKey(), std::move(s));
+        g_ink.AddStroke(commitKey, std::move(s));
         g_dirty = true;
     }
     g_live.erase(it);
@@ -1191,6 +1196,57 @@ static void SessionTick()
     }
 }
 
+// ---------------------------------------------------------------- 书写中拦截翻页
+//
+// 快速书写时手掌边缘、翻页笔或误触方向键/空格/滚轮会让 PowerPoint 在一笔未抬时翻页：
+// 当前笔画的页 key、采样与提交都会被切走，表现为线条被拉直/错页。这里装两个低级钩子，
+// 只在“确有未抬笔笔画”（g_live 非空）的短暂窗口内吞掉翻页输入，其余时间全部放行，
+// 不影响正常翻页、课后播放器和其他软件。低级钩子回调就在本 UI 线程的消息循环上执行。
+
+static bool StrokeActive() { return !g_live.empty(); }
+
+static LRESULT CALLBACK BlockNavKeyProc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && StrokeActive()) {
+        const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        switch (k->vkCode) {
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+        case VK_PRIOR: case VK_NEXT:        // PageUp / PageDown
+        case VK_SPACE: case VK_BACK:       // 空格 / Backspace 也是 PPT 翻页
+        case VK_HOME: case VK_END:
+        case VK_RETURN:
+            return 1;                       // 非零 = 吞掉该事件，不交给 PPT
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static LRESULT CALLBACK BlockNavMouseProc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HC_ACTION && StrokeActive()) {
+        // 书写拖动中滚轮与鼠标侧键（XButton）也可能触发翻页，一并拦住；移动/左右键放行
+        if (wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL ||
+            wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP)
+            return 1;
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static void InstallNavHooks()
+{
+    // 低级钩子不需要独立 DLL；dwThreadId=0 为全局，回调由安装线程的消息循环派发
+    g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, BlockNavKeyProc, g_hInst, 0);
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, BlockNavMouseProc, g_hInst, 0);
+    LogF(L"[input] 翻页拦截钩子 kb=%p mouse=%p",
+         static_cast<void*>(g_kbHook), static_cast<void*>(g_mouseHook));
+}
+
+static void UninstallNavHooks()
+{
+    if (g_kbHook)    { UnhookWindowsHookEx(g_kbHook);    g_kbHook = nullptr; }
+    if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = nullptr; }
+}
+
 // ---------------------------------------------------------------- 窗口
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -1517,12 +1573,15 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         else if (wantPicker)   player::OpenPicker(hInst);
     }
 
+    InstallNavHooks();
+
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    UninstallNavHooks();
     tray::Shutdown();
     CoUninitialize();
     return 0;

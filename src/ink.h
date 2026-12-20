@@ -39,6 +39,7 @@ struct Stroke
     float        base = 6.f;   // 标称宽度（滑块值），即笔画主体宽度
     float        t0 = 0;       // 起笔时刻，会话毫秒
     float        tEnd = 0;     // 抬笔时刻，会话毫秒
+    long long    pageKey = 0;  // 起笔时所在页 key（仅运行期，不写进 .ink）；防止书写中途翻页错页
     std::vector<Sample> pts;
 
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;   // 抬笔后缓存的轮廓
