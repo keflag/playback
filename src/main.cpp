@@ -124,6 +124,7 @@ static int    g_colorIdx = 0;
 static float  g_widthPx = 20.f;        // 笔画主体宽度（滑块值），鸿合对照约 24~28
 static const float kWidthMin = 4.f, kWidthMax = 56.f;
 static int    g_penModeIdx = 0;        // 0 软笔（默认）/ 1 硬笔
+static bool   g_eraserTool = false;    // 当前工具=橡皮擦（局部擦除），与笔/穿透互斥
 static std::wstring g_loadedPres;      // 已经载入笔迹的演示文稿，避免重复读盘
 static std::wstring g_inkPath;         // 当前演示文稿的落盘路径（退出放映后 probe 会清 presName）
 static bool   g_dirty = false;
@@ -265,6 +266,7 @@ static const int ID_MODE = 30;
 static const int ID_CLEAR = 40;
 static const int ID_UNDO = 42;
 static const int ID_REDO = 43;
+static const int ID_ERASER = 44;
 static const int ID_EXIT = 50;
 static const int ID_PAGE = 70;
 
@@ -288,6 +290,8 @@ static void LayoutToolbar()
     items.push_back({ ID_UNDO, 52 });
     items.push_back({ 60, 6 });
     items.push_back({ ID_REDO, 52 });
+    items.push_back({ 60, 6 });
+    items.push_back({ ID_ERASER, 56 });
     items.push_back({ 60, 6 });
     items.push_back({ ID_CLEAR, 56 });
     items.push_back({ 60, 6 });
@@ -480,6 +484,10 @@ static void DrawToolbar()
                        g_txt);
             }
         }
+        else if (b.id == ID_ERASER) {
+            if (g_eraserTool) FillRound(r, kHl, 8.f);
+            TextIn(L"橡皮", r, g_eraserTool ? kInkWhite : kDim, g_txt);
+        }
         else if (b.id == ID_UNDO || b.id == ID_REDO) {
             // 没有可撤销/重做的动作时变灰，但仍占据布局，避免按钮左右跳动
             const bool en = (b.id == ID_UNDO) ? g_ink.CanUndo(PageKey())
@@ -612,6 +620,7 @@ static void AppendHistory(UINT32 pid, POINTER_INPUT_TYPE t, Stroke* s)
 // 一体机上那支笔的压力曲线各家不同，接进来只会退化成等宽线。
 static PenMode ModeFor(POINTER_INPUT_TYPE, UINT32)
 {
+    if (g_eraserTool) return PenMode::Eraser;
     return g_penModeIdx == 1 ? PenMode::Hard : PenMode::Pseudo;
 }
 
@@ -631,6 +640,8 @@ static void DrawDot(const D2D1_COLOR_F& c, float x, float y, float w)
 static void DrawStroke(Stroke& s, double localT, bool live = false)
 {
     if (s.pts.empty()) return;
+    // 橡皮擦不直接出色：由 DrawLiveInk 做几何布尔减，这里兜底跳过，避免被当成彩笔描出
+    if (s.mode == PenMode::Eraser) return;
 
     size_t n = s.pts.size();
     bool partial = false;
@@ -659,6 +670,111 @@ static void DrawStroke(Stroke& s, double localT, bool live = false)
         s.geoDirty = false;
     }
     if (s.geo) { g_brush->SetColor(s.color); g_dc->FillGeometry(s.geo.Get(), g_brush.Get()); }
+}
+
+// ---------------------------------------------------------------- 橡皮擦
+//
+// 浮层背景是透明的（下面就是 PPT），不能用“画背景色”的方式擦。这里把橡皮擦轨迹
+// 做成圆头宽走廊几何，再从被擦笔迹的填充轮廓里做布尔差（EXCLUDE），得到真正被挖空
+// 的笔迹几何；橡皮擦本身不留颜色。几何方案在现有 ID2D1DeviceContext 上直接可用，
+// 且不会擦穿到 PPT。
+
+// 一笔普通笔迹的覆盖几何：多点用缓存轮廓，单点用与 DrawDot 同半径的圆几何
+static ComPtr<ID2D1Geometry> PenCoverGeometry(Stroke& s)
+{
+    if (s.pts.size() == 1) {
+        const float r = std::max(0.8f, s.base * 0.25f);   // 与 DrawDot 的半径保持一致
+        ComPtr<ID2D1EllipseGeometry> e;
+        if (SUCCEEDED(g_d2d->CreateEllipseGeometry(
+                D2D1::Ellipse(D2D1::Point2F(s.pts[0].x, s.pts[0].y), r, r), &e)))
+            return e;
+        return nullptr;
+    }
+
+    const FhOptions opt = MakeInkOptions(s.base, s.mode == PenMode::Hard);
+    if (s.geoDirty || !s.geo) {
+        s.geo = BuildFreehand(g_d2d.Get(), s.pts.data(), s.pts.size(), opt);
+        s.geoDirty = false;
+    }
+    return s.geo;
+}
+
+// 橡皮擦轨迹的加宽走廊（缓存进 Stroke.geo，和普通笔轮廓共用一个缓存位，类型不冲突）
+static ID2D1Geometry* EraserCorridor(Stroke& s)
+{
+    if (s.geoDirty || !s.geo) {
+        s.geo = BuildEraserGeometry(g_d2d.Get(), s.pts.data(), s.pts.size(), s.base);
+        s.geoDirty = false;
+    }
+    return s.geo.Get();
+}
+
+static ComPtr<ID2D1Geometry> BoolGeom(ID2D1Geometry* a, ID2D1Geometry* b,
+                                      D2D1_COMBINE_MODE mode)
+{
+    return CombineGeom(g_d2d.Get(), a, b, mode);
+}
+
+// 绘制当前页全部已提交笔迹 + 正在写的笔；存在橡皮擦时走“反向累积擦除掩码 + 正向绘制”，
+// 保证时序正确：后写的橡皮擦只擦它之前（含正在拖的最新橡皮对全部已提交笔迹）的墨迹，
+// 之后新写的字不会被早先的橡皮误擦。
+static void DrawLiveInk(std::vector<Stroke>& strokes)
+{
+    ComPtr<ID2D1Geometry> liveMask;
+    std::vector<Stroke*> livePens;
+    for (auto& kv : g_live) {
+        Stroke& ls = kv.second;
+        if (ls.mode == PenMode::Eraser) {
+            if (ID2D1Geometry* eg = EraserCorridor(ls))
+                liveMask = BoolGeom(liveMask.Get(), eg, D2D1_COMBINE_MODE_UNION);
+        } else {
+            livePens.push_back(&ls);
+        }
+    }
+
+    bool hasEraser = (liveMask != nullptr);
+    for (auto& s : strokes)
+        if (s.mode == PenMode::Eraser) { hasEraser = true; break; }
+
+    // 没有任何橡皮擦时严格走原路径，老笔迹的观感与性能完全不变
+    if (!hasEraser) {
+        for (auto& s : strokes) DrawStroke(s, -1);
+        for (auto& kv : g_live) DrawStroke(kv.second, -1, true);
+        return;
+    }
+
+    const size_t n = strokes.size();
+    std::vector<ComPtr<ID2D1Geometry>> vis(n);
+
+    // 反向：从最新到最早，遇到橡皮就并入掩码，普通笔用“自身轮廓 - 当前掩码”
+    ComPtr<ID2D1Geometry> mask = liveMask;
+    for (size_t k = n; k-- > 0;) {
+        Stroke& s = strokes[k];
+        if (s.mode == PenMode::Eraser) {
+            if (ID2D1Geometry* eg = EraserCorridor(s))
+                mask = BoolGeom(mask.Get(), eg, D2D1_COMBINE_MODE_UNION);
+        } else {
+            ComPtr<ID2D1Geometry> cover = PenCoverGeometry(s);
+            if (mask && cover)
+                vis[k] = BoolGeom(cover.Get(), mask.Get(), D2D1_COMBINE_MODE_EXCLUDE);
+            else
+                vis[k] = cover;
+        }
+    }
+
+    // 正向绘制，保持笔画原本的上下叠放顺序
+    for (size_t k = 0; k < n; ++k) {
+        if (!vis[k]) continue;
+        g_brush->SetColor(strokes[k].color);
+        g_dc->FillGeometry(vis[k].Get(), g_brush.Get());
+    }
+    for (Stroke* p : livePens) DrawStroke(*p, -1, true);
+
+    // 拖动中的橡皮描一圈作用范围，抬笔后橡皮本身不留任何痕迹
+    if (liveMask) {
+        g_brush->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.9f));
+        g_dc->DrawGeometry(liveMask.Get(), g_brush.Get(), 1.5f);
+    }
 }
 
 // 渲染节流：Present 会阻塞等合成器取帧，若每个输入消息都同步整帧重绘，
@@ -696,8 +812,7 @@ static void Render()
         const long long key = PageKey();
         auto& strokes = g_ink.Page(key).strokes;
 
-        for (auto& s : strokes) DrawStroke(s, -1);
-        for (auto& kv : g_live) DrawStroke(kv.second, -1, true);
+        DrawLiveInk(strokes);
 
         LayoutToolbar();
         DrawToolbar();
@@ -866,10 +981,17 @@ static void OnToolbar(int id)
 
     if (id == ID_PEN) {
         SetPenEnabled(!g_penEnabled);
+        g_eraserTool = false;   // 「笔/手」键总是回到书写工具
     } else if (id >= ID_COLOR0 && id < ID_COLOR0 + 6) {
         g_colorIdx = id - ID_COLOR0;
+        g_eraserTool = false;   // 选颜色即回到画笔
     } else if (id == ID_MODE) {
         g_penModeIdx = (g_penModeIdx + 1) % 2;
+        g_eraserTool = false;   // 切换软/硬笔也退出橡皮
+    } else if (id == ID_ERASER) {
+        g_eraserTool = !g_eraserTool;
+        // 橡皮必须吃到指针输入：若当前是“穿透给 PPT”的手模式，先切回可书写
+        if (g_eraserTool && !g_penEnabled) SetPenEnabled(true);
     } else if (id == ID_UNDO || id == ID_REDO) {
         ApplyUndoRedo(id == ID_UNDO);
     } else if (id == ID_CLEAR) {
@@ -1109,8 +1231,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (hit == ID_MODE) { SetModeFromX(static_cast<float>(pt.x)); Render(); return 0; }
         if (hit) { OnToolbar(hit); Render(); return 0; }
 
-        Stroke* s = BeginStroke(0xFFFFFFFFu,
-                                g_penModeIdx == 1 ? PenMode::Hard : PenMode::Pseudo,
+        const PenMode mouseMode = g_eraserTool
+            ? PenMode::Eraser
+            : (g_penModeIdx == 1 ? PenMode::Hard : PenMode::Pseudo);
+        Stroke* s = BeginStroke(0xFFFFFFFFu, mouseMode,
                                 static_cast<float>(pt.x), static_cast<float>(pt.y), 1.f);
         SetCapture(hwnd);
         Render();

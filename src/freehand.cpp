@@ -424,3 +424,56 @@ ComPtr<ID2D1PathGeometry> BuildFreehand(ID2D1Factory1* f, const Sample* p, size_
     sink->Close();
     return geo;
 }
+
+ComPtr<ID2D1PathGeometry> BuildEraserGeometry(
+    ID2D1Factory1* f, const Sample* p, size_t n, float width)
+{
+    if (!f || !p || n == 0 || width <= 0.f) return nullptr;
+
+    // 先建一条开放中心线，再 Widen 成圆头宽走廊；擦除边缘因此是圆润的普通橡皮手感
+    ComPtr<ID2D1PathGeometry> line;
+    if (FAILED(f->CreatePathGeometry(&line))) return nullptr;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(line->Open(&sink))) return nullptr;
+
+    sink->BeginFigure(D2D1::Point2F(p[0].x, p[0].y), D2D1_FIGURE_BEGIN_FILLED);
+    if (n == 1) {
+        // 零长度线段在 Widen 下可能退化为空，补一个极小偏移，靠圆头端帽形成近圆擦头
+        sink->AddLine(D2D1::Point2F(p[0].x + 0.01f, p[0].y));
+    } else {
+        for (size_t i = 1; i < n; ++i)
+            sink->AddLine(D2D1::Point2F(p[i].x, p[i].y));
+    }
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    sink->Close();
+
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND, 1.f, D2D1_DASH_STYLE_SOLID, 0.f);
+    ComPtr<ID2D1StrokeStyle> style;
+    f->CreateStrokeStyle(sp, nullptr, 0, &style);   // 失败传 nullptr 也有默认端帽兜底
+
+    ComPtr<ID2D1PathGeometry> wide;
+    if (FAILED(f->CreatePathGeometry(&wide))) return nullptr;
+    ComPtr<ID2D1GeometrySink> ws;
+    if (FAILED(wide->Open(&ws))) return nullptr;
+    line->Widen(width, style.Get(), nullptr, ws.Get());
+    ws->Close();
+    return wide;
+}
+
+ComPtr<ID2D1Geometry> CombineGeom(
+    ID2D1Factory1* f, ID2D1Geometry* a, ID2D1Geometry* b, D2D1_COMBINE_MODE mode)
+{
+    if (!a) return b;
+    if (!b) return a;
+    if (!f) return nullptr;
+
+    ComPtr<ID2D1PathGeometry> out;
+    if (FAILED(f->CreatePathGeometry(&out))) return nullptr;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(out->Open(&sink))) return nullptr;
+    a->CombineWithGeometry(b, mode, nullptr, 0.f, sink.Get());
+    sink->Close();
+    return out;
+}

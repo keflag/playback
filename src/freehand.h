@@ -40,3 +40,12 @@ inline FhOptions MakeInkOptions(float baseDiameter, bool hardPen)
 // 返回可直接填充的闭合轮廓；点数不足返回 nullptr（单点由调用方画圆点）
 Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildFreehand(
     ID2D1Factory1* f, const Sample* p, size_t n, const FhOptions& opt);
+
+// 橡皮擦走廊：把中心线按 width（直径）做圆头加宽，得到可用于布尔减的闭合几何。
+// 单点也返回一个近圆形擦头。
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> BuildEraserGeometry(
+    ID2D1Factory1* f, const Sample* p, size_t n, float width);
+
+// 两个几何做并集/差集，返回新几何；a 或 b 为空时直接返回另一个（AddRef）。
+Microsoft::WRL::ComPtr<ID2D1Geometry> CombineGeom(
+    ID2D1Factory1* f, ID2D1Geometry* a, ID2D1Geometry* b, D2D1_COMBINE_MODE mode);

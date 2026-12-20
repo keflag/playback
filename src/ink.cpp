@@ -199,8 +199,12 @@ bool InkBook::Load(const std::wstring& path)
             if (!R(f, mode) || !R(f, s.color.r) || !R(f, s.color.g) ||
                 !R(f, s.color.b) || !R(f, s.color.a) ||
                 !R(f, s.base) || !R(f, s.t0) || !R(f, s.tEnd)) { fclose(f); return false; }
-            // 老文件把 1/2 当压力档存过，现在 1、2 一律按软笔读，只有 0 是硬笔
-            s.mode = (mode == 0) ? PenMode::Hard : PenMode::Pseudo;
+            // 橡皮擦是新取值 3，原样保留；老文件把 1/2 当压力档存过，1、2 一律按软笔读，
+            // 只有 0 是硬笔，其余未知值也安全回退成软笔。
+            if (mode == static_cast<int>(PenMode::Eraser))
+                s.mode = PenMode::Eraser;
+            else
+                s.mode = (mode == 0) ? PenMode::Hard : PenMode::Pseudo;
 
             int n = 0;
             if (!R(f, n) || n < 0 || n > 100000) { fclose(f); return false; }

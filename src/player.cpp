@@ -191,6 +191,8 @@ void LoadCurrentFrame(PlayerState* st)
 void DrawPlayerStroke(PlayerState* st, Stroke& s, double localT)
 {
     if (s.pts.empty() || !st->rt || !st->brush) return;
+    // 橡皮不作为彩色笔迹直接画；含橡皮的会话由 DrawPlayerInk 走几何布尔减
+    if (s.mode == PenMode::Eraser) return;
     auto* rt = st->rt.Get();
     auto* br = st->brush.Get();
 
@@ -223,6 +225,120 @@ void DrawPlayerStroke(PlayerState* st, Stroke& s, double localT)
         s.geoDirty = false;
     }
     if (s.geo) { br->SetColor(s.color); rt->FillGeometry(s.geo.Get(), br); }
+}
+
+// 该笔在当前播放时刻应显示到第几个采样点（截断规则与 DrawPlayerStroke 完全一致）
+size_t PlayerVisibleCount(const Stroke& s, double pos)
+{
+    const double localT = pos - static_cast<double>(s.t0);
+    if (localT < 0) return s.pts.size();
+    size_t n = 0;
+    while (n < s.pts.size() && s.pts[n].t <= localT) ++n;
+    return n;
+}
+
+// 普通笔迹“当前可见前缀”的填充几何：单点用与 DrawPlayerStroke 相同半径的圆，
+// 多点前缀走轮廓算法；整条已出现时复用 Stroke.geo 缓存。
+ComPtr<ID2D1Geometry> PlayerPenGeom(Stroke& s, size_t n)
+{
+    if (n == 0) return nullptr;
+    auto* f = g_pf.Get();
+
+    if (n == 1) {
+        const float r = std::max(0.8f, s.base * 0.5f);
+        ComPtr<ID2D1EllipseGeometry> e;
+        if (SUCCEEDED(f->CreateEllipseGeometry(
+                D2D1::Ellipse(D2D1::Point2F(s.pts[0].x, s.pts[0].y), r, r), &e)))
+            return e;
+        return nullptr;
+    }
+
+    const FhOptions opt = MakeInkOptions(s.base, s.mode == PenMode::Hard);
+    if (n == s.pts.size()) {
+        if (s.geoDirty || !s.geo) {
+            s.geo = BuildFreehand(f, s.pts.data(), s.pts.size(), opt);
+            s.geoDirty = false;
+        }
+        return s.geo;
+    }
+    return BuildFreehand(f, s.pts.data(), n, opt);
+}
+
+// 橡皮擦“当前可见前缀”的圆头走廊几何；整条已出现时复用缓存
+ComPtr<ID2D1Geometry> PlayerEraserGeom(Stroke& s, size_t n)
+{
+    if (n == 0) return nullptr;
+    if (n == s.pts.size()) {
+        if (s.geoDirty || !s.geo) {
+            s.geo = BuildEraserGeometry(g_pf.Get(), s.pts.data(), s.pts.size(), s.base);
+            s.geoDirty = false;
+        }
+        return s.geo;
+    }
+    return BuildEraserGeometry(g_pf.Get(), s.pts.data(), n, s.base);
+}
+
+// 按播放时刻绘制全部已出现笔迹。无橡皮的会话严格走旧的逐笔生长路径（零回归）；
+// 含橡皮时按会话顺序反向累积“截至当前时刻已出现的橡皮走廊”掩码，对每支普通笔做
+// EXCLUDE，保证后写的橡皮只擦它之前的墨迹，且播放进度同时约束笔与橡皮的前缀长度。
+// 调用前需已在 RT 上设好会话坐标 -> 视频矩形的变换。
+void DrawPlayerInk(PlayerState* st)
+{
+    auto& all = st->ses.strokes;
+
+    bool hasEraser = false;
+    for (const Stroke& s : all) {
+        if (st->pos + 0.5 < s.t0) continue;
+        if (s.mode == PenMode::Eraser) { hasEraser = true; break; }
+    }
+
+    if (!hasEraser) {
+        for (auto& s : all) {
+            if (st->pos + 0.5 < s.t0) continue;
+            DrawPlayerStroke(st, s, st->pos - static_cast<double>(s.t0));
+        }
+        return;
+    }
+
+    struct Item { size_t idx; size_t n; };
+    std::vector<Item> items;
+    items.reserve(all.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+        Stroke& s = all[i];
+        if (st->pos + 0.5 < s.t0) continue;
+        const size_t n = PlayerVisibleCount(s, st->pos);
+        if (n > 0) items.push_back({ i, n });
+    }
+
+    const size_t m = items.size();
+    std::vector<ComPtr<ID2D1Geometry>> vis(m);
+    ComPtr<ID2D1Geometry> mask;
+
+    for (size_t k = m; k-- > 0;) {
+        Stroke& s = all[items[k].idx];
+        const size_t n = items[k].n;
+        if (s.mode == PenMode::Eraser) {
+            ComPtr<ID2D1Geometry> eg = PlayerEraserGeom(s, n);
+            if (eg)
+                mask = CombineGeom(g_pf.Get(), mask.Get(), eg.Get(), D2D1_COMBINE_MODE_UNION);
+        } else {
+            ComPtr<ID2D1Geometry> cover = PlayerPenGeom(s, n);
+            if (mask && cover)
+                vis[k] = CombineGeom(g_pf.Get(), cover.Get(), mask.Get(),
+                                     D2D1_COMBINE_MODE_EXCLUDE);
+            else
+                vis[k] = cover;
+        }
+    }
+
+    auto* rt = st->rt.Get();
+    auto* br = st->brush.Get();
+    for (size_t k = 0; k < m; ++k) {
+        if (!vis[k]) continue;
+        Stroke& s = all[items[k].idx];
+        br->SetColor(s.color);
+        rt->FillGeometry(vis[k].Get(), br);
+    }
 }
 
 // 视频按比例铺满整个客户区（四周仅留窄边），控制条作为半透明胶囊悬浮在画面底部
@@ -353,10 +469,7 @@ void RenderPlayer(HWND h)
     xf._31 = video.left;
     xf._32 = video.top;
     st->rt->SetTransform(xf);
-    for (auto& s : st->ses.strokes) {
-        if (st->pos + 0.5 < s.t0) continue;
-        DrawPlayerStroke(st, s, st->pos - static_cast<double>(s.t0));
-    }
+    DrawPlayerInk(st);
     st->rt->SetTransform(D2D1::Matrix3x2F::Identity());
 
     // 视频边框

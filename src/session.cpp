@@ -100,7 +100,11 @@ bool ReadStroke(FILE* f, Stroke& s)
     if (!RVal(f, s.color.r) || !RVal(f, s.color.g) ||
         !RVal(f, s.color.b) || !RVal(f, s.color.a)) return false;
     if (!RVal(f, s.base) || !RVal(f, s.t0) || !RVal(f, s.tEnd)) return false;
-    s.mode = (mode == 0) ? PenMode::Hard : PenMode::Pseudo;
+    // 与 ink.cpp 同一套取值：3=橡皮擦原样保留；0=硬笔，其余（含历史 1/2）按软笔
+    if (mode == static_cast<std::int32_t>(PenMode::Eraser))
+        s.mode = PenMode::Eraser;
+    else
+        s.mode = (mode == 0) ? PenMode::Hard : PenMode::Pseudo;
 
     std::int32_t n = 0;
     if (!RVal(f, n) || n < 0 || n > 200000) return false;

@@ -39,6 +39,7 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
 | 换颜色 | 红 / 蓝 / 绿 / 黄 / 黑 / 白 六色 |
 | 撤销 / 重做 | 工具条「撤销 / 重做」按钮，或放映期间的 `Ctrl+Z`、`Ctrl+Y`、`Ctrl+Shift+Z`；清页也能整批撤销。按钮在无可撤销动作时置灰 |
 | 清页 | 只清当前页，整批进入撤销栈可恢复；撤销/重做/清页都会立即存盘 |
+| 橡皮擦（局部擦除） | 工具条「橡皮」沿轨迹做**局部墨迹擦除**（圆头宽走廊几何对笔迹轮廓做布尔差 EXCLUDE，透明浮层上不会擦穿到 PPT），不是整笔对象删除；橡皮本身以 `mode=3` 笔迹入栈，可撤销/重做/存盘，课后回放按时间还原“擦到哪没到哪” |
 | 跨放映语义 | 退出放映即视为提交：先存盘再清空本场撤销/重做历史；再次放映看到的旧批注是“已保存基线”，撤销只作用于本次新写的笔画，不会一键清空整页 |
 | 笔 / 穿透 | F8 或工具条「笔」键：关闭后所有输入透传给 PowerPoint（点超链接等） |
 | 课后独立回放 | 托盘「回放」打开会话选择器，再进独立回放窗：关键帧画面 + 页码/动画步骤指示 + 按时间生长的笔迹，支持播放/暂停、重播、1/2/4/8 倍速、拖拽进度 |
@@ -46,7 +47,7 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
 | 便携存储 + 迁移 | 数据全部在 exe 旁 `notes\`；首次启动自动把旧版 `%LOCALAPPDATA%\PptInk`、`%LOCALAPPDATA%\playback` 下的 `.ink` 无损迁入 |
 | 落盘格式 | 持久笔迹本 `book.ink`（INK1）；课堂会话 `session.pb`（PBS1）+ 原始分辨率高清 PNG 关键帧（旧会话为 JPG，回放兼容），均为自有二进制格式 |
 
-明确**不做**：橡皮擦、**录音（刻意不录任何声音）**、手势、WPS 兼容、PPT 插件。
+明确**不做**：整笔对象删除式橡皮（本项目的橡皮是普通局部擦除）、**录音（刻意不录任何声音）**、手势、WPS 兼容、PPT 插件。
 
 ## 三、课后回放、会话与笔记存储
 
@@ -67,7 +68,7 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
 - **录制内容（无音频）**：进入放映并拿到文稿名后创建会话；持续记录三类信息——① 状态事件：时间戳、页码、`SlideID`、动画 `clickIndex/clickCount`；② 关键帧事件：对应某张 `frames\fXXXXXX.png`（旧会话 `.jpg`）；③ 当次新写的笔迹（带相对会话起点的毫秒时间戳）。退出放映或退出程序时写 `session.pb`。
 - **关键帧怎么抓**：优先用 `PrintWindow(PW_RENDERFULLCONTENT)` 只拍 PowerPoint 放映窗口本身（不含批注浮层）；失败时短暂隐藏批注浮层，用屏幕 DC 兜底截屏，再用 WIC 按窗口/屏幕原始分辨率编码为无损 PNG（早期版本为宽 1280、质量 0.78 的 JPEG，播放器仍可读取）。翻页/动画步骤变化并稳定约半秒后截帧（连续点击会不断推后，避免拍到动画中间态），另有约 20s 的定时兜底帧。
 - **会话选择器**：报表 ListView 列出 `notes\` 下全部会话，列为「上课时间 / 演示文稿 / 时长 / 笔迹 / 关键帧」；双击一行或点「播放回放」打开回放窗，「打开所在目录」在资源管理器中定位该会话文件夹。
-- **回放窗**：独立的 `ID2D1HwndRenderTarget` 自绘窗口，与主浮层的 DirectComposition 路径互不干扰。关键帧按时间切换，笔迹复用 `freehand.cpp` 的同一套轮廓算法、按起笔时间逐笔生长；左上角胶囊实时显示「第 N 页 · 动画步骤 K」（取 `t ≤ 当前播放位置` 的最新状态事件）；底部控制条支持播放/暂停、重播、倍速循环、可拖拽进度条与 `mm:ss / mm:ss` 时间，窗口可缩放，画面按 16:9 等比 letterbox，笔迹坐标随同一变换矩阵对齐关键帧。
+- **回放窗**：独立的 `ID2D1HwndRenderTarget` 自绘窗口，与主浮层的 DirectComposition 路径互不干扰。关键帧按时间切换，笔迹复用 `freehand.cpp` 的同一套轮廓算法、按起笔时间逐笔生长；左上角胶囊实时显示「第 N 页 · 动画步骤 K」（取 `t ≤ 当前播放位置` 的最新状态事件）；底部控制条支持播放/暂停、重播、倍速循环、可拖拽进度条与 `mm:ss / mm:ss` 时间，窗口可缩放，画面按 16:9 等比 letterbox，笔迹坐标随同一变换矩阵对齐关键帧。会话含橡皮擦时，播放器对“截至当前播放位置已出现”的橡皮前缀做反向累积掩码，再对每支普通笔求几何差集，还原橡皮的时序擦除；没有橡皮的旧会话严格走原来的逐笔生长路径。
 - **旧数据迁移**：启动时 `store::MigrateOldNotes()` 扫描两个旧 `%LOCALAPPDATA%` 目录，把 `.ink` 按文稿词干迁入新布局；同名且同大小视为重复直接清理旧文件，同名但大小不同则另存为 `book-from-<旧目录>.ink`，绝不覆盖。
 - `notes/`、`build/`、`*.exe`、`*.log` 均已在 `.gitignore`，个人笔记与课堂数据不会进仓库。
 
@@ -96,7 +97,7 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
 工具条在**屏幕底部居中**（考虑教师操作高度），平时半透明、命中区域才响应。从左到右依次为：
 
 ```
-P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | 重做 | 清页 | ×
+P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | 重做 | 橡皮 | 清页 | ×
 ```
 
 | 键 / 操作 | 作用 |
@@ -121,7 +122,7 @@ P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | �
   - `main.cpp`：主浮层窗口、工具条、指针输入、撤销/重做接线、会话录制接线、生命周期与消息循环。
   - `probe.cpp`：放映窗口探测、ROT/NativeOM 挂载、页码/SlideID/`GetClickIndex` 读取。
   - `ink.cpp`：笔迹数据结构、INK1 二进制读写、每页撤销/重做动作栈。
-  - `freehand.cpp`：中心线拟合与轮廓几何（软笔/硬笔、收锋）。
+  - `freehand.cpp`：中心线拟合与轮廓几何（软笔/硬笔、收锋）、橡皮擦圆头走廊 `BuildEraserGeometry` 与几何并/差集 `CombineGeom`。
   - `store.cpp`：exe 旁 `notes\` 路径布局、旧数据迁移、资源管理器打开目录。
   - `session.cpp`：PBS1 会话的录制器、序列化/反序列化、`ListSessions` 扫描。
   - `capture.cpp`：`PrintWindow` 抓 PPT 窗 + 屏幕 DC 兜底，WIC 编码高清 PNG（按扩展名兼容 JPEG）。
@@ -131,7 +132,7 @@ P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | �
 - **输入**：未开 `EnableMouseInPointer`，鼠标走 `WM_MOUSE*`，触屏/笔走 `WM_POINTER*`（`lParam` 与 `ptPixelLocation` 都是屏幕坐标，要减浮层窗口原点 `g_winX/g_winY`）。多指用 pointer id 各自维护一条 `Stroke`。
 - **探测**：`EnumWindows` 找类名 `screenClass` 判放映；数据优先走 ROT：`CLSIDFromProgID("PowerPoint.Application")` → `GetActiveObject` → `IDispatch` 动态 Invoke 读 `ActivePresentation.Slides.Count`、`ActivePresentation.SlideShowWindow.View` 的 `CurrentShowPosition`、`Slide.SlideIndex/SlideID`、`GetClickIndex()/GetClickCount()`、`ActivePresentation.FullName`；页码以 `SlideIndex` 为准并识别结束黑屏的 `Count+1`。放映中 `AccessibleObjectFromWindow(OBJID_NATIVEOM)` 恒回 `E_FAIL 0x80004005`，只保留为兜底。
 - **数据格式（均锁版本 1，扩展字段需升版本并保留旧文件可读）**：
-  - INK1：`"INK1" | i32 ver | i32 pageCount`，每页 `i64 key | i32 strokeCount`，每笔记录模式/颜色/宽度/时间与逐点 `x,y,p,w,t`。撤销/重做栈只在内存，不写入 INK1。
+  - INK1：`"INK1" | i32 ver | i32 pageCount`，每页 `i64 key | i32 strokeCount`，每笔记录模式（`0` 硬笔 / `1` 软笔 / `3` 橡皮擦，刻意跳过历史值 `2`）/颜色/宽度/时间与逐点 `x,y,p,w,t`。撤销/重做栈只在内存，不写入 INK1。
   - PBS1：`"PBS1" | i32 ver`，头部为长度前缀 UTF-8 字符串（会话 id、文稿名、完整路径）+ 起始 Unix 秒、屏幕宽高、时长；随后是状态/帧事件数组与“和 INK1 完全相同的单笔字节”。
 - **D2D 坑**：`CreateBitmapFromDxgiSurface` 只给 `TARGET` 会返回 `E_INVALIDARG`，必须 `TARGET | CANNOT_DRAW`；交换链用 `B8G8R8A8_UNORM / ALPHA_MODE_PREMULTIPLIED / FLIP_SEQUENTIAL`。包含 `windows.h` 前定义 `NOMINMAX`，否则 `std::min/max/clamp` 会被宏搞坏；含反斜杠的注释行尾不要留 `\`（会触发 C4010 行连接吞掉下行声明）。
 - **单实例**：`CreateMutexW("Local\\PlaybackOverlay_singleton")`，否则两个浮层叠画，症状是“一笔画出好几笔”。
