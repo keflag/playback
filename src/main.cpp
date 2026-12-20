@@ -1073,9 +1073,14 @@ static void SyncOverlayToShow()
             want = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
         }
 
+        // 首次显形或矩形变化后必须主动出一帧：本窗是 NOREDIRECTIONBITMAP + 按需渲染，
+        // 只 ShowWindow 不会自动绘制，旧版要等用户点一下产生输入才看到工具条/笔迹。
+        bool frameNeeded = false;
+
         if (!g_visible) {
             ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
             g_visible = true;
+            frameNeeded = true;
             SetPenEnabled(true, /*force=*/true);
             RegisterEditHotkeys();
         }
@@ -1089,6 +1094,7 @@ static void SyncOverlayToShow()
             g_winX = want.left;
             g_winY = want.top;
             Resize(w, h);
+            frameNeeded = true;
         } else {
             // 位置没变也要定期提一次 topmost，别被其他置顶窗压下去
             SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
@@ -1099,6 +1105,11 @@ static void SyncOverlayToShow()
         if (g_rwnd && IsWindowVisible(g_rwnd)) {
             SetWindowPos(g_rwnd, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        if (frameNeeded) {
+            g_pendingRender = true;
+            Render();   // 立即出首帧；若被 10ms 节流挡下，16ms 渲染定时器会凭 pending 补帧
         }
     } else {
         if (g_visible) {
