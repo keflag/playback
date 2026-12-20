@@ -90,3 +90,7 @@ exe 的清单（`src/app.manifest`）要求管理员权限，所以**每次启�
 ## 七、日志
 
 每次启动覆盖写 exe 同目录的 `playback.log`（同时输出到 `OutputDebugString`）。关键行前缀：`[win]` 窗口与生命周期、`[gfx]` 图形初始化、`[probe]` 放映探测与页码、`[input]` 笔/穿透、`[ink]` 落笔与落盘、`[replay]` 回放、`[ui]` 工具条动作。
+
+## 八、许可证
+
+本项目基于 [GNU Affero General Public License v3.0（AGPL-3.0）](LICENSE) 发布，完整协议文本见 [LICENSE](LICENSE)。
