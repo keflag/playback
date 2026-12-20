@@ -6,7 +6,8 @@
 // 不做：图形识别、荧光笔、激光笔、白板、导出、录音、WPS 兼容。
 //
 // 结构：探测 PowerPoint 放映窗口（screenClass）+ 自绘的透明置顶浮层（DirectComposition）。
-// 不写加载项、不注入、不 hook，放映状态只经公开 COM 接口读取。
+// 不写加载项、不注入 DLL；放映状态只经公开 COM 接口读取，仅在书写未抬笔时用
+// WH_KEYBOARD_LL/WH_MOUSE_LL 低级钩子临时拦截翻页输入。
 //
 // 热键：F8 笔 / 穿透  F9 软笔 / 硬笔  F10 粗细  F11 颜色  F12 退出
 //       放映中 Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 重做（退出放映即释放）
@@ -1197,11 +1198,10 @@ static void SetPenEnabled(bool on, bool force = false)
     if (!force && g_penEnabled == on) return;
     g_penEnabled = on;
 
-    LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
-    if (on) ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
-    else    ex |= static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
-    SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, ex);
-
+    // 穿透不整窗切 WS_EX_TRANSPARENT：那样会把底部工具条也一起穿透（切不回来），
+    // 且运行中改 ExStyle 常要补 SWP_FRAMECHANGED 才刷新命中。现在统一由
+    // WM_NCHITTEST 按区域判定——选择模式下只有控件返回 HTCLIENT，画布返回
+    // HTTRANSPARENT，点击/触摸直接落到下面的 PowerPoint。
     if (on) {
         RegisterPointerInputTarget(g_hwnd, PT_TOUCH);
         RegisterPointerInputTarget(g_hwnd, PT_PEN);
@@ -1828,8 +1828,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
 
+    case WM_NCHITTEST: {
+        // 选择（穿透）模式的核心：控件区域可点，其余画布把命中让给 PowerPoint。
+        // 笔模式整窗都是 HTCLIENT（画布要起笔）。
+        if (!g_probe.State().inShow) return HTTRANSPARENT;
+
+        POINT sp{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };   // 屏幕坐标
+        POINT cp = sp;
+        ScreenToClient(hwnd, &cp);
+
+        if (!g_penEnabled) {
+            LayoutChrome();   // WM_NCHITTEST 可能先于本帧 Render，先保证矩形最新
+            if (HitChrome(cp.x, cp.y) != 0) return HTCLIENT;
+            return HTTRANSPARENT;
+        }
+        return HTCLIENT;
+    }
+
     case WM_SETCURSOR:
-        // 浮层客户区始终显示普通指针箭头；橡皮的尺寸由额外圆环表达
+        // 浮层客户区始终显示普通指针箭头；橡皮的尺寸由额外圆环表达。
+        // 穿透画布在 WM_NCHITTEST 已让给 PPT，不会走到这里，光标由 PPT 决定。
         if (LOWORD(lParam) == HTCLIENT) {
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             return TRUE;
