@@ -703,6 +703,9 @@ void RegisterPlayerClasses(HINSTANCE hInst)
     wc.lpszClassName = L"PlaybackPlayerWnd";
     RegisterClassExW(&wc);
 
+    // 选择器由系统控件构成、自身不画背景，必须给父窗一个背景画刷；否则失焦/最小化
+    // 再恢复时父窗背景无人擦除重绘，会变成一片黑。播放器每帧自绘整窗，仍用空画刷。
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
     wc.lpfnWndProc = PickerWndProc;
     wc.lpszClassName = L"PlaybackPickerWnd";
     RegisterClassExW(&wc);
@@ -755,7 +758,15 @@ void OpenPicker(HINSTANCE hInst)
 
     if (g_picker && IsWindow(g_picker)) {
         RefreshPicker(g_picker);
-        ShowWindow(g_picker, SW_SHOW);
+        // SW_SHOW 不会把最小化的窗口还原；从任务栏/托盘再次打开时必须显式 SW_RESTORE
+        if (IsIconic(g_picker))
+            ShowWindow(g_picker, SW_RESTORE);
+        else
+            ShowWindow(g_picker, SW_SHOW);
+        // 强制父窗与所有子控件（ListView/按钮）立即整体重绘，杜绝恢复后黑底
+        RedrawWindow(g_picker, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE |
+                     RDW_UPDATENOW | RDW_FRAME);
         SetForegroundWindow(g_picker);
         return;
     }
