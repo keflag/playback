@@ -1,5 +1,8 @@
 ﻿# playback —— PowerPoint 放映批注浮层（C++ / Direct2D，非插件）
 
+> [!IMPORTANT]
+> 本项目部分代码使用了 AI 工具进行编写
+
 一个独立进程的透明置顶浮层：PowerPoint 进入放映时自动出现，退出放映自动收墨并保存。
 不注册 COM 加载项、不碰 PPT 文件、不依赖 VSTO / Qt / Python，因此不会被 PowerPoint 判定为插件。
 
