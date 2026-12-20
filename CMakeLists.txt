@@ -12,6 +12,7 @@ add_executable(playback WIN32
     src/store.cpp
     src/session.cpp
     src/capture.cpp
+    src/player.cpp
     src/app.manifest
 )
 
@@ -25,5 +26,5 @@ target_link_options(playback PRIVATE /MANIFEST:EMBED /MANIFESTUAC:NO)
 target_link_libraries(playback PRIVATE
     d3d11 dxgi dcomp d2d1 dwrite
     oleacc ole32 oleaut32 user32 gdi32 shell32
-    windowscodecs
+    windowscodecs comctl32
 )

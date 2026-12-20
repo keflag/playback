@@ -10,6 +10,6 @@ if errorlevel 1 (
     exit /b 1
 )
 if not exist build mkdir build
-cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /W3 /wd4267 /wd4244 /DUNICODE /D_UNICODE /Fo:build\ /Fe:build\playback.exe src\main.cpp src\probe.cpp src\ink.cpp src\freehand.cpp src\store.cpp src\session.cpp src\capture.cpp /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:src\app.manifest
+cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /W3 /wd4267 /wd4244 /DUNICODE /D_UNICODE /Fo:build\ /Fe:build\playback.exe src\main.cpp src\probe.cpp src\ink.cpp src\freehand.cpp src\store.cpp src\session.cpp src\capture.cpp src\player.cpp /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:src\app.manifest
 if errorlevel 1 exit /b 1
 echo BUILD OK: build\playback.exe

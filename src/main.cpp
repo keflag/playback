@@ -18,6 +18,7 @@
 
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 
 #include <d2d1_3.h>
 #include <d3d11.h>
@@ -42,6 +43,7 @@
 #include "store.h"
 #include "session.h"
 #include "capture.h"
+#include "player.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -86,6 +88,7 @@ static void LogF(const wchar_t* fmt, ...)
 
 // ---------------------------------------------------------------- 全局状态
 
+static HINSTANCE g_hInst = nullptr;
 static HWND g_hwnd = nullptr;
 static UINT g_w = 0, g_h = 0;
 static int  g_winX = 0, g_winY = 0;   // 浮层原点：指针消息给的是屏幕坐标，减掉才是笔迹坐标
@@ -1497,6 +1500,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
 {
+    g_hInst = hInst;
+
     wchar_t exe[MAX_PATH] = {};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring p = exe;
@@ -1570,6 +1575,26 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     SetTimer(g_hwnd, 1, 16, nullptr);    // 渲染节拍（约 60fps）
 
     LogLine(L"[win] 就绪：等 PowerPoint 开始放映（F8 笔/穿透，F12 退出）");
+
+    // 命令行直达回放：--picker 打开会话列表；--play <会话目录> 直接打开某节课
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        std::wstring playDir;
+        bool wantPicker = false;
+        if (argv) {
+            for (int i = 1; i < argc; ++i) {
+                if (_wcsicmp(argv[i], L"--picker") == 0) {
+                    wantPicker = true;
+                } else if (_wcsicmp(argv[i], L"--play") == 0 && i + 1 < argc) {
+                    playDir = argv[++i];
+                }
+            }
+            LocalFree(argv);
+        }
+        if (!playDir.empty()) player::OpenSession(hInst, playDir);
+        else if (wantPicker)   player::OpenPicker(hInst);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
