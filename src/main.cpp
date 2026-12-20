@@ -38,6 +38,7 @@
 #include "ink.h"
 #include "freehand.h"
 #include "probe.h"
+#include "store.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -969,35 +970,10 @@ static void InitReplayWindow(HINSTANCE hInst)
 
 // ---------------------------------------------------------------- 落盘
 
-static std::wstring SaveDir()
-{
-    wchar_t buf[MAX_PATH] = {};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    std::wstring d = (n > 0 && n < MAX_PATH) ? buf : L"C:\\Temp";
-    d += L"\\playback";
-    CreateDirectoryW(d.c_str(), nullptr);
-    return d;
-}
-
-// 文件名里不能出现的字符一律换成下划线
-static std::wstring Sanitize(std::wstring s)
-{
-    for (auto& c : s)
-        if (c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' ||
-            c == L'"' || c == L'<' || c == L'>' || c == L'|') c = L'_';
-    if (s.empty()) s = L"untitled";
-    return s;
-}
-
+// 笔迹本统一落在 exe 同目录的 notes\<文稿名>\book.ink（便携存储，见 store.h）
 static std::wstring InkPathFor(const std::wstring& presName)
 {
-    std::wstring name = presName;
-    const size_t slash = name.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) name = name.substr(slash + 1);
-    const size_t dot = name.find_last_of(L'.');
-    if (dot != std::wstring::npos && dot > 0) name = name.substr(0, dot);
-    if (name.empty()) name = L"untitled";
-    return SaveDir() + L"\\" + Sanitize(name) + L".ink";
+    return store::BookPath(presName);
 }
 
 static void SaveIfDirty()
@@ -1351,6 +1327,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     g_tick0 = static_cast<double>(GetTickCount64());
+
+    // 笔记便携化：确保 <exe目录>\notes，并把旧 %LOCALAPPDATA% 里的笔记无损迁入
+    store::NotesDir();
+    store::MigrateOldNotes();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

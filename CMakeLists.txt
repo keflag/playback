@@ -9,6 +9,7 @@ add_executable(playback WIN32
     src/probe.cpp
     src/ink.cpp
     src/freehand.cpp
+    src/store.cpp
     src/app.manifest
 )
 
