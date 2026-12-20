@@ -44,6 +44,7 @@
 #include "session.h"
 #include "capture.h"
 #include "player.h"
+#include "tray.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -1574,6 +1575,10 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     SetTimer(g_hwnd, 2, 250, nullptr);   // 放映探测
     SetTimer(g_hwnd, 1, 16, nullptr);    // 渲染节拍（约 60fps）
 
+    // 系统托盘常驻：右键“打开笔记目录 / 回放 / 退出”，双击打开回放选择器
+    const bool trayOk = tray::Init(hInst, g_hwnd);
+    LogLine(trayOk ? L"[tray] 托盘图标已注册" : L"[tray] 托盘图标注册失败");
+
     LogLine(L"[win] 就绪：等 PowerPoint 开始放映（F8 笔/穿透，F12 退出）");
 
     // 命令行直达回放：--picker 打开会话列表；--play <会话目录> 直接打开某节课
@@ -1602,6 +1607,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         DispatchMessageW(&msg);
     }
 
+    tray::Shutdown();
     CoUninitialize();
     return 0;
 }

@@ -13,6 +13,7 @@ add_executable(playback WIN32
     src/session.cpp
     src/capture.cpp
     src/player.cpp
+    src/tray.cpp
     src/app.manifest
 )
 
