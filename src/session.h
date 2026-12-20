@@ -2,7 +2,7 @@
 //
 // 会话目录：notes/<文稿>/sessions/<YYYYMMDD_HHMMSS>/
 //   session.pb           本模块读写的二进制（PBS1）
-//   frames/f000001.jpg   关键帧图片，事件里的 frame 是从 1 开始的序号
+//   frames/f000001.png   关键帧图片（旧会话可能是 .jpg，播放器两者都认），frame 从 1 开始
 //
 // 时间统一用“相对会话开始的毫秒”（float），笔迹 Stroke.t0/tEnd 在入会话时
 // 已从进程零点换算成会话相对值；Sample.t 仍是相对起笔的毫秒，不变。

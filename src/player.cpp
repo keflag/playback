@@ -140,9 +140,19 @@ void LoadCurrentFrame(PlayerState* st)
     st->frameBmp.Reset();
     if (want <= 0 || !st->rt || !g_wic) return;
 
-    wchar_t name[40];
-    swprintf_s(name, L"\\frames\\f%06d.jpg", want);
-    const std::wstring path = st->dir + name;
+    // 新版关键帧是高清 PNG；2026-12-20 之前的旧会话是 JPG，按序号两种扩展名都找
+    std::wstring path;
+    static const wchar_t* kExts[2] = { L".png", L".jpg" };
+    for (const wchar_t* ext : kExts) {
+        wchar_t name[40];
+        swprintf_s(name, L"\\frames\\f%06d%s", want, ext);
+        std::wstring cand = st->dir + name;
+        if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            path = std::move(cand);
+            break;
+        }
+    }
+    if (path.empty()) return;
 
     ComPtr<IWICBitmapDecoder> dec;
     if (FAILED(g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,

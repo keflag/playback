@@ -44,7 +44,7 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
 | 课后独立回放 | 托盘「回放」打开会话选择器，再进独立回放窗：关键帧画面 + 页码/动画步骤指示 + 按时间生长的笔迹，支持播放/暂停、重播、1/2/4/8 倍速、拖拽进度 |
 | 系统托盘常驻 | 自绘图标；右键「打开笔记目录 / 回放 / 退出 playback」，左键双击 = 回放 |
 | 便携存储 + 迁移 | 数据全部在 exe 旁 `notes\`；首次启动自动把旧版 `%LOCALAPPDATA%\PptInk`、`%LOCALAPPDATA%\playback` 下的 `.ink` 无损迁入 |
-| 落盘格式 | 持久笔迹本 `book.ink`（INK1）；课堂会话 `session.pb`（PBS1）+ 关键帧 JPEG，均为自有二进制格式 |
+| 落盘格式 | 持久笔迹本 `book.ink`（INK1）；课堂会话 `session.pb`（PBS1）+ 原始分辨率高清 PNG 关键帧（旧会话为 JPG，回放兼容），均为自有二进制格式 |
 
 明确**不做**：橡皮擦、**录音（刻意不录任何声音）**、手势、WPS 兼容、PPT 插件。
 
@@ -60,12 +60,12 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
             <YYYYMMDD_HHMMSS>/        一次放映 = 一个会话目录
                 session.pb            时间轴 + 当次笔迹（PBS1）
                 frames/
-                    f000001.jpg        关键帧（翻页 / 动画步骤稳定后的 PPT 画面）
-                    f000002.jpg ...
+                    f000001.png        高清关键帧（翻页 / 动画步骤稳定后的 PPT 画面）
+                    f000002.png ...    （2026-12-20 之前的旧会话为 .jpg）
 ```
 
-- **录制内容（无音频）**：进入放映并拿到文稿名后创建会话；持续记录三类信息——① 状态事件：时间戳、页码、`SlideID`、动画 `clickIndex/clickCount`；② 关键帧事件：对应某张 `frames\fXXXXXX.jpg`；③ 当次新写的笔迹（带相对会话起点的毫秒时间戳）。退出放映或退出程序时写 `session.pb`。
-- **关键帧怎么抓**：优先用 `PrintWindow(PW_RENDERFULLCONTENT)` 只拍 PowerPoint 放映窗口本身（不含批注浮层）；失败时短暂隐藏浮层与 F7 小窗，用屏幕 DC 兜底截屏，再用 WIC 编码为宽 1280 的 JPEG。翻页/动画步骤变化并稳定约半秒后截帧（连续点击会不断推后，避免拍到动画中间态），另有约 20s 的定时兜底帧。
+- **录制内容（无音频）**：进入放映并拿到文稿名后创建会话；持续记录三类信息——① 状态事件：时间戳、页码、`SlideID`、动画 `clickIndex/clickCount`；② 关键帧事件：对应某张 `frames\fXXXXXX.png`（旧会话 `.jpg`）；③ 当次新写的笔迹（带相对会话起点的毫秒时间戳）。退出放映或退出程序时写 `session.pb`。
+- **关键帧怎么抓**：优先用 `PrintWindow(PW_RENDERFULLCONTENT)` 只拍 PowerPoint 放映窗口本身（不含批注浮层）；失败时短暂隐藏浮层与 F7 小窗，用屏幕 DC 兜底截屏，再用 WIC 按窗口/屏幕原始分辨率编码为无损 PNG（早期版本为宽 1280、质量 0.78 的 JPEG，播放器仍可读取）。翻页/动画步骤变化并稳定约半秒后截帧（连续点击会不断推后，避免拍到动画中间态），另有约 20s 的定时兜底帧。
 - **会话选择器**：报表 ListView 列出 `notes\` 下全部会话，列为「上课时间 / 演示文稿 / 时长 / 笔迹 / 关键帧」；双击一行或点「播放回放」打开回放窗，「打开所在目录」在资源管理器中定位该会话文件夹。
 - **回放窗**：独立的 `ID2D1HwndRenderTarget` 自绘窗口，与主浮层的 DirectComposition 路径互不干扰。关键帧按时间切换，笔迹复用 `freehand.cpp` 的同一套轮廓算法、按起笔时间逐笔生长；左上角胶囊实时显示「第 N 页 · 动画步骤 K」（取 `t ≤ 当前播放位置` 的最新状态事件）；底部控制条支持播放/暂停、重播、倍速循环、可拖拽进度条与 `mm:ss / mm:ss` 时间，窗口可缩放，画面按 16:9 等比 letterbox，笔迹坐标随同一变换矩阵对齐关键帧。
 - **与 F7 小回放的区别**：F7 浮窗只在放映时重放“当前这一页”的笔迹绘制过程；课后回放是独立窗口，按整节课时间轴还原 PPT 关键帧、动画步骤和全部笔迹。
@@ -126,7 +126,7 @@ P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | �
   - `freehand.cpp`：中心线拟合与轮廓几何（软笔/硬笔、收锋）。
   - `store.cpp`：exe 旁 `notes\` 路径布局、旧数据迁移、资源管理器打开目录。
   - `session.cpp`：PBS1 会话的录制器、序列化/反序列化、`ListSessions` 扫描。
-  - `capture.cpp`：`PrintWindow` 抓 PPT 窗 + 屏幕 DC 兜底，WIC 编码 JPEG。
+  - `capture.cpp`：`PrintWindow` 抓 PPT 窗 + 屏幕 DC 兜底，WIC 编码高清 PNG（按扩展名兼容 JPEG）。
   - `player.cpp`：会话选择器（ListView 报表）与课后独立回放窗（D2D 自绘 + WIC 解码）。
   - `tray.cpp`：托盘图标、右键菜单与 `TaskbarCreated` 重建。
 - **窗口**：主浮层 `WS_POPUP + WS_EX_TOPMOST|TOOLWINDOW|NOACTIVATE|NOREDIRECTIONBITMAP`，DirectComposition + D2D，预乘 alpha，不抢焦点，放映中键盘仍归 PowerPoint；课后回放窗与托盘宿主窗是另外的普通顶层窗，回放窗关闭不退出进程（主消息循环常驻）。

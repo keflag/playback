@@ -1,4 +1,4 @@
-// capture.cpp —— GDI 抓帧 + WIC 编码/缩放 JPEG
+// capture.cpp —— GDI 抓帧 + WIC 编码（高清 PNG / 兼容 JPEG）
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <string>
 
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
@@ -85,8 +86,18 @@ bool LooksNearBlack(const DibFrame& d)
     return (sum / cnt) < 12;   // 每像素三通道总和均值，正常幻灯片远高于此
 }
 
-bool EncodeJpeg(HBITMAP src, int srcW, int srcH, int targetW, const std::wstring& path)
+bool EndsWithNoCase(const std::wstring& s, const wchar_t* suffix)
 {
+    const size_t n = wcslen(suffix);
+    if (s.size() < n) return false;
+    return _wcsicmp(s.c_str() + s.size() - n, suffix) == 0;
+}
+
+// 统一编码出口：.png 走无损高清，其余按高质量 JPEG（兼容旧调用/旧会话）
+bool EncodeFrame(HBITMAP src, int srcW, int srcH, int targetW, const std::wstring& path)
+{
+    const bool png = EndsWithNoCase(path, L".png");
+
     ComPtr<IWICImagingFactory> fac;
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   IID_PPV_ARGS(&fac));
@@ -97,21 +108,22 @@ bool EncodeJpeg(HBITMAP src, int srcW, int srcH, int targetW, const std::wstring
     if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
 
     ComPtr<IWICBitmapEncoder> enc;
-    if (FAILED(fac->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &enc))) return false;
+    const GUID& container = png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg;
+    if (FAILED(fac->CreateEncoder(container, nullptr, &enc))) return false;
     if (FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
 
     ComPtr<IWICBitmapFrameEncode> frame;
     ComPtr<IPropertyBag2> bag;
     if (FAILED(enc->CreateNewFrame(&frame, &bag))) return false;
 
-    // 课堂关键帧：78% 质量足够看清文字，体积约 80~180KB/张
-    if (bag) {
+    // JPEG 给高质量档；PNG 无损，不需要质量属性
+    if (!png && bag) {
         PROPBAG2 opt{};
         opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_R4;
-        v.fltVal = 0.78f;
+        v.fltVal = 0.92f;
         bag->Write(1, &opt, &v);
         VariantClear(&v);
     }
@@ -133,6 +145,16 @@ bool EncodeJpeg(HBITMAP src, int srcW, int srcH, int targetW, const std::wstring
         }
     }
 
+    // 显式转到各编码器稳吃的像素格式，避免 32bppBGR 在 PNG/JPEG 上的兼容差异
+    ComPtr<IWICFormatConverter> cv;
+    const WICPixelFormatGUID dstFmt =
+        png ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+    if (SUCCEEDED(fac->CreateFormatConverter(&cv)) &&
+        SUCCEEDED(cv->Initialize(source.Get(), dstFmt, WICBitmapDitherTypeNone,
+                                 nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        source = cv;
+    }
+
     if (FAILED(frame->WriteSource(source.Get(), nullptr))) return false;
     if (FAILED(frame->Commit())) return false;
     if (FAILED(enc->Commit())) return false;
@@ -143,7 +165,7 @@ bool EncodeJpeg(HBITMAP src, int srcW, int srcH, int targetW, const std::wstring
 
 namespace cap {
 
-bool CaptureWindowJpeg(HWND hwnd, const RECT& rc, const std::wstring& path, int targetWidth)
+bool CaptureWindow(HWND hwnd, const RECT& rc, const std::wstring& path, int targetWidth)
 {
     if (!hwnd || IsRectEmpty(&rc)) return false;
     const int w = rc.right - rc.left;
@@ -157,14 +179,14 @@ bool CaptureWindowJpeg(HWND hwnd, const RECT& rc, const std::wstring& path, int 
         if (CreateDib(screen, w, h, d)) {
             const BOOL pw = PrintWindow(hwnd, d.dc, PW_RENDERFULLCONTENT);
             if (pw && !LooksNearBlack(d))
-                ok = EncodeJpeg(d.bmp, w, h, targetWidth, path);
+                ok = EncodeFrame(d.bmp, w, h, targetWidth, path);
         }
     }
     ReleaseDC(nullptr, screen);
     return ok;
 }
 
-bool CaptureScreenJpeg(const RECT& rc, const std::wstring& path, int targetWidth)
+bool CaptureScreen(const RECT& rc, const std::wstring& path, int targetWidth)
 {
     if (IsRectEmpty(&rc)) return false;
     const int w = rc.right - rc.left;
@@ -178,7 +200,7 @@ bool CaptureScreenJpeg(const RECT& rc, const std::wstring& path, int targetWidth
         if (CreateDib(screen, w, h, d)) {
             if (BitBlt(d.dc, 0, 0, w, h, screen, rc.left, rc.top,
                        SRCCOPY | CAPTUREBLT)) {
-                ok = EncodeJpeg(d.bmp, w, h, targetWidth, path);
+                ok = EncodeFrame(d.bmp, w, h, targetWidth, path);
             }
         }
     }

@@ -8,7 +8,7 @@
 //           sessions/
 //               <YYYYMMDD_HHMMSS>/       一次上课一个会话目录
 //                   session.pb           时间轴 + 当次笔迹
-//                   frames/f000001.jpg    关键帧（PPT 翻页 / 动画步骤后的画面）
+//                   frames/f000001.png    高清关键帧（旧会话可能为 .jpg）
 //
 // 旧版本把笔记放在 %LOCALAPPDATA%/PptInk 或 .../playback，启动时无损迁移进新布局。
 #pragma once

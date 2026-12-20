@@ -1224,17 +1224,18 @@ static void DoCapture(double now)
 
     const int idx = g_rec.AllocFrameIndex();
     wchar_t name[40];
-    swprintf_s(name, L"\\frames\\f%06d.jpg", idx);
+    // 高清关键帧：原始分辨率 PNG，课堂投影上的小字也不发虚
+    swprintf_s(name, L"\\frames\\f%06d.png", idx);
     const std::wstring path = g_sessionDir + name;
 
-    bool ok = cap::CaptureWindowJpeg(st.screenHwnd, rc, path, 1280);
+    bool ok = cap::CaptureWindow(st.screenHwnd, rc, path, 0);
     if (!ok) {
         const bool ovVis = g_visible && g_hwnd && IsWindowVisible(g_hwnd);
         const bool rwVis = g_rwnd && IsWindowVisible(g_rwnd);
         if (ovVis) ShowWindow(g_hwnd, SW_HIDE);
         if (rwVis) ShowWindow(g_rwnd, SW_HIDE);
         Sleep(70);   // 等 DWM 把浮层隐藏后的画面合成出来
-        ok = cap::CaptureScreenJpeg(rc, path, 1280);
+        ok = cap::CaptureScreen(rc, path, 0);
         if (ovVis) ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
         if (rwVis) ShowWindow(g_rwnd, SW_SHOWNOACTIVATE);
         LogLine(L"[session] PrintWindow 抓帧失败，改用屏幕兜底");
