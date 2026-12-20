@@ -46,6 +46,11 @@ public:
     bool ExitShow();                  // 退出全屏放映（不是退出 playback 进程）
     int  SlideIndexForId(long long slideId);  // SlideID -> SlideIndex，取不到返回 0
 
+    // —— 幻灯片缩略图（页码按钮的“每页预览”网格用）——
+    // 经 Slide.Export 把全部页导出为 <dir>\slide_<1基序号>.png（PNG）。
+    // targetWidth 为期望像素宽，高按文稿 PageSetup 比例换算；返回总页数，0=失败。
+    int  ExportAllSlidePngs(const std::wstring& dir, int targetWidth);
+
 private:
     bool AttachRot();
     void Attach(HWND hint);

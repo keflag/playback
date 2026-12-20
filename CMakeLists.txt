@@ -14,6 +14,7 @@ add_executable(playback WIN32
     src/capture.cpp
     src/player.cpp
     src/tray.cpp
+    src/slidepick.cpp
     src/app.manifest
 )
 

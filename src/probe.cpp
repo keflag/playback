@@ -1,8 +1,14 @@
+// probe.h 会引入 <windows.h>；先关掉 min/max 宏，否则 std::max 会被宏展开成语法错误
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "probe.h"
 
 #include <oleacc.h>
 #include <oleauto.h>
 
+#include <cmath>
 #include <string>
 
 // 只读状态，全部经由 IDispatch 的后期绑定调用。
@@ -250,6 +256,42 @@ HWND FindTopWindowByClass(const wchar_t* cls)
     }, reinterpret_cast<LPARAM>(&ctx));
 
     return ctx.found;
+}
+
+// 调用 Slide.Export(FileName, FilterName, ScaleWidth, ScaleHeight) 导出单页 PNG。
+// 注意：IDispatch 位置参数在 rgvarg 中必须逆序摆放（最后一个形参位于数组最前）。
+bool CallSlideExport(IDispatch* slide, const std::wstring& path, int width, int height)
+{
+    if (!slide) return false;
+    LPOLESTR n = const_cast<LPOLESTR>(L"Export");
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(slide->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    VARIANT args[4]{};
+    args[0].vt = VT_I4;   args[0].lVal = height;                          // ScaleHeight
+    args[1].vt = VT_I4;   args[1].lVal = width;                           // ScaleWidth
+    args[2].vt = VT_BSTR;  args[2].bstrVal = SysAllocString(L"PNG");       // FilterName
+    args[3].vt = VT_BSTR;  args[3].bstrVal = SysAllocString(path.c_str()); // FileName
+
+    DISPPARAMS dp{};
+    dp.rgvarg = args;
+    dp.cArgs = 4;
+
+    VARIANT res;
+    VariantInit(&res);
+    HRESULT hr = slide->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT,
+                               DISPATCH_METHOD, &dp, &res, nullptr, nullptr);
+    VariantClear(&res);
+    VariantClear(&args[2]);
+    VariantClear(&args[3]);
+
+    if (FAILED(hr)) {
+        LogLine(L"[probe] Slide.Export 失败 hr=0x" + Hex8(static_cast<unsigned>(hr)) +
+                L" path=" + path);
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -640,4 +682,48 @@ int PptProbe::SlideIndexForId(long long slideId)
 
     pres->Release();
     return result;
+}
+
+int PptProbe::ExportAllSlidePngs(const std::wstring& dir, int targetWidth)
+{
+    if (!m_app || targetWidth <= 0 || dir.empty()) return 0;
+
+    IDispatch* pres = nullptr;
+    if (!GetDisp(m_app, L"ActivePresentation", &pres) || !pres) return 0;
+
+    // 按文稿 PageSetup 的宽高比换算高度，避免 4:3 文稿被硬压成 16:9
+    double ratio = 16.0 / 9.0;
+    IDispatch* setup = nullptr;
+    if (GetDisp(pres, L"PageSetup", &setup) && setup) {
+        int sw = 0, sh = 0;
+        if (GetInt(setup, L"SlideWidth", &sw) &&
+            GetInt(setup, L"SlideHeight", &sh) && sw > 0 && sh > 0)
+            ratio = static_cast<double>(sw) / static_cast<double>(sh);
+        setup->Release();
+    }
+    const int targetHeight = std::max(1, static_cast<int>(std::lround(targetWidth / ratio)));
+
+    int total = 0;
+    IDispatch* slides = nullptr;
+    if (GetDisp(pres, L"Slides", &slides) && slides) {
+        GetInt(slides, L"Count", &total);
+
+        int ok = 0;
+        for (int i = 1; i <= total; ++i) {
+            IDispatch* sl = nullptr;
+            if (!GetItem(slides, i, &sl) || !sl) continue;
+
+            const std::wstring path = dir + L"\\slide_" + std::to_wstring(i) + L".png";
+            if (CallSlideExport(sl, path, targetWidth, targetHeight)) ++ok;
+            sl->Release();
+        }
+
+        LogLine(L"[probe] 导出幻灯片缩略图 " + std::to_wstring(ok) + L"/" +
+                std::to_wstring(total) + L" 到 " + dir);
+        slides->Release();
+        if (ok == 0) total = 0;   // 一页都没导出成功，整体按失败处理
+    }
+
+    pres->Release();
+    return total;
 }

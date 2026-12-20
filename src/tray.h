@@ -6,9 +6,6 @@
 
 #include <windows.h>
 
-#include <string>
-#include <vector>
-
 namespace tray {
 
 // 注册托盘图标并创建宿主窗。hMain 为主浮层窗，“退出”时向它发 DestroyWindow，
@@ -21,9 +18,5 @@ void Shutdown();
 // 在当前光标位置弹出与托盘右键完全相同的菜单（打开笔记目录 / 回放 / 退出）。
 // 供主浮层控制条的“菜单”按钮复用，避免再维护一套菜单。
 void ShowContextMenuAtCursor();
-
-// 弹出一个单选字符串菜单（用于“索引/跳页”）。
-// 返回用户选中项的 1 基序号；取消或无项时返回 0。
-int PickFromMenu(const std::vector<std::wstring>& items);
 
 } // namespace tray

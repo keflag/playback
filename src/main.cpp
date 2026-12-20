@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -48,6 +49,7 @@
 #include "capture.h"
 #include "player.h"
 #include "tray.h"
+#include "slidepick.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -269,7 +271,9 @@ struct TBtn { int id; D2D1_RECT_F r; };
 static std::vector<TBtn> g_chrome;
 
 static D2D1_RECT_F g_barBg{};
-static D2D1_RECT_F g_prevRc{}, g_nextRc{}, g_chipRc{};
+// 左右两角各一个 ‹ › 翻页胶囊；每个胶囊含上一页/下一页两个命中矩形（共 4 个）
+static D2D1_RECT_F g_navBg[2]{};
+static D2D1_RECT_F g_navBtn[4]{};   // 0=左‹ 1=左› 2=右‹ 3=右›
 static D2D1_RECT_F g_penPanelRc{}, g_erasePanelRc{};
 static D2D1_RECT_F g_penTypeRc[2]{};   // 0=软笔 1=硬笔
 static D2D1_RECT_F g_colorRc[6]{};
@@ -278,6 +282,9 @@ static D2D1_RECT_F g_sliderTrack{};    // 软笔粗细视觉轨道，左右端�
 
 // 弹出面板：0 关闭，1 软笔面板，2 橡皮面板
 static int g_panel = 0;
+
+// 幻灯片缩略图预览窗是否打开（主条页码按钮的高亮态）
+static bool g_slidePickOpen = false;
 
 // 橡皮细/中/粗三档直径（物理 px），默认中档
 static const float kEraseWidth[3] = { 14.f, 30.f, 52.f };
@@ -296,20 +303,20 @@ static const int ID_UNDO = 42;
 static const int ID_REDO = 43;
 static const int ID_ERASER = 44;
 static const int ID_EXIT = 50;          // 退出 PowerPoint 全屏放映（不是退出进程）
-static const int ID_PAGE = 70;          // 顶部“第 x/N 页 · 索引”芯片
+static const int ID_PAGE = 70;          // 主控制条内页码按钮：打开每页缩略图预览
 static const int ID_SELECT = 51;        // 选择/指针：穿透给 PPT，不书写
 static const int ID_MENU = 52;          // 菜单（与托盘右键同一组动作）
-static const int ID_PREV = 53;          // 左下角上一页
-static const int ID_NEXT = 54;          // 右下角下一页
+static const int ID_PREV = 53;          // 两角胶囊里的“上一页”（左右各一个）
+static const int ID_NEXT = 54;          // 两角胶囊里的“下一页”（左右各一个）
 static const int ID_PEN_HARD = 110;
 static const int ID_PEN_SOFT = 111;
 static const int ID_ERASE_MODE = 120;
 static const int ID_ERASE_SIZE0 = 130;  // 130..132 = 细/中/粗
 static const int ID_PANEL_BG = 150;     // 面板空白区：吞掉点击，避免误起笔
 
-// 中间主控制条从左到右的按钮（漫游/手掌按用户要求不做）
+// 中间主控制条从左到右的按钮（漫游/手掌按用户要求不做；页码在恢复与退出之间）
 static const int kBarIds[] = {
-    ID_MENU, ID_SELECT, ID_PEN, ID_ERASER, ID_UNDO, ID_REDO, ID_EXIT
+    ID_MENU, ID_SELECT, ID_PEN, ID_ERASER, ID_UNDO, ID_REDO, ID_PAGE, ID_EXIT
 };
 
 static D2D1_RECT_F BtnRect(int id)
@@ -324,7 +331,9 @@ static void LayoutChrome()
 {
     g_chrome.clear();
     g_sliderTrack = D2D1::RectF(0, 0, 0, 0);
-    g_barBg = g_prevRc = g_nextRc = g_chipRc = D2D1::RectF(0, 0, 0, 0);
+    g_barBg = D2D1::RectF(0, 0, 0, 0);
+    for (auto& r : g_navBg)  r = D2D1::RectF(0, 0, 0, 0);
+    for (auto& r : g_navBtn) r = D2D1::RectF(0, 0, 0, 0);
     g_penPanelRc = g_erasePanelRc = D2D1::RectF(0, 0, 0, 0);
     g_erModeRc = g_erClearRc = D2D1::RectF(0, 0, 0, 0);
     for (auto& r : g_penTypeRc) r = D2D1::RectF(0, 0, 0, 0);
@@ -348,18 +357,21 @@ static void LayoutChrome()
         g_chrome.push_back({ kBarIds[i], D2D1::RectF(x, barY, x + BTN_W, barY + BAR_H) });
     }
 
-    // ---- 左下角“上一页” / 右下角“下一页”大胶囊 ----
-    const float PW = 150.f, PH = 46.f;
-    const float py = barY + (BAR_H - PH) * 0.5f;
-    g_prevRc = D2D1::RectF(24.f, py, 24.f + PW, py + PH);
-    g_nextRc = D2D1::RectF(W - 24.f - PW, py, W - 24.f, py + PH);
-    g_chrome.push_back({ ID_PREV, g_prevRc });
-    g_chrome.push_back({ ID_NEXT, g_nextRc });
-
-    // ---- 顶部居中“第 x / N 页 · 索引”芯片 ----
-    const float CW = 204.f, CH = 34.f;
-    g_chipRc = D2D1::RectF((W - CW) * 0.5f, 16.f, (W + CW) * 0.5f, 16.f + CH);
-    g_chrome.push_back({ ID_PAGE, g_chipRc });
+    // ---- 左下角、右下角各一个 ‹ › 翻页胶囊（两侧都是完整的上一页+下一页）----
+    // 胶囊只放纯箭头、不显示页码；页码统一收进中间主控制条。
+    const float NW = 98.f, NH = 46.f;
+    const float ny = barY + (BAR_H - NH) * 0.5f;
+    const float navX[2] = { 24.f, W - 24.f - NW };
+    for (int c = 0; c < 2; ++c) {
+        const float x0 = navX[c];
+        g_navBg[c] = D2D1::RectF(x0, ny, x0 + NW, ny + NH);
+        const float half = NW * 0.5f;
+        g_navBtn[c * 2 + 0] = D2D1::RectF(x0, ny, x0 + half, ny + NH);
+        g_navBtn[c * 2 + 1] = D2D1::RectF(x0 + half, ny, x0 + NW, ny + NH);
+        // 左右两侧用相同 ID，OnToolbar 只按动作处理；重复矩形由反序命中表统一扫描
+        g_chrome.push_back({ ID_PREV, g_navBtn[c * 2 + 0] });
+        g_chrome.push_back({ ID_NEXT, g_navBtn[c * 2 + 1] });
+    }
 
     // ---- 软笔弹出面板（锚到“软笔”按钮上方，整体夹在屏幕内）----
     if (g_panel == 1) {
@@ -627,11 +639,55 @@ static void GlyphTrash(const D2D1_RECT_F& r, D2D1_COLOR_F c)
     g_dc->DrawLine(D2D1::Point2F(cx + 3, cy - 1), D2D1::Point2F(cx + 3, cy + 8), g_brush.Get(), 1.8f);
 }
 
+// 翻页胶囊里的纯 V 形箭头：left=true 画 ‹，否则画 ›
+static void GlyphChevron(const D2D1_RECT_F& r, bool left, D2D1_COLOR_F c)
+{
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float dx = 5.f;    // 尖端到两端的水平距离
+    const float hy = 11.f;   // 箭头半高
+    g_brush->SetColor(c);
+    if (left) {
+        g_dc->DrawLine(D2D1::Point2F(cx + dx, cy - hy),
+                       D2D1::Point2F(cx - dx, cy), g_brush.Get(), 3.f);
+        g_dc->DrawLine(D2D1::Point2F(cx - dx, cy),
+                       D2D1::Point2F(cx + dx, cy + hy), g_brush.Get(), 3.f);
+    } else {
+        g_dc->DrawLine(D2D1::Point2F(cx - dx, cy - hy),
+                       D2D1::Point2F(cx + dx, cy), g_brush.Get(), 3.f);
+        g_dc->DrawLine(D2D1::Point2F(cx + dx, cy),
+                       D2D1::Point2F(cx - dx, cy + hy), g_brush.Get(), 3.f);
+    }
+}
+
+// 页码按钮上的“幻灯片网格/总览”图标：2×2 四个小圆角块
+static void GlyphSlides(const D2D1_RECT_F& r, D2D1_COLOR_F c)
+{
+    const float cx = (r.left + r.right) * 0.5f;
+    const float cy = (r.top + r.bottom) * 0.5f;
+    const float s = 9.5f;    // 每块边长
+    const float gap = 3.5f;
+    const float step = s + gap;
+    g_brush->SetColor(c);
+    for (int iy = 0; iy < 2; ++iy) {
+        for (int ix = 0; ix < 2; ++ix) {
+            const float x0 = cx - step + ix * step + gap * 0.5f;
+            const float y0 = cy - step + iy * step + gap * 0.5f;
+            g_dc->FillRoundedRectangle(
+                D2D1::RoundedRect(D2D1::RectF(x0, y0, x0 + s, y0 + s), 2.f, 2.f),
+                g_brush.Get());
+        }
+    }
+}
+
 // ================= 中间主控制条 =================
 
 static void DrawMainBar()
 {
     FillRound(g_barBg, kBarBg, 14.f);
+
+    const auto& pst = g_probe.State();
+    wchar_t pageLabel[24]{};
 
     for (int id : kBarIds) {
         const D2D1_RECT_F r = BtnRect(id);
@@ -652,6 +708,15 @@ static void DrawMainBar()
                         glyphColor = active ? kAccent : kInkWhite; break;
         case ID_UNDO:   enabled = g_ink.CanUndo(); ico = ICO_UNDO; label = L"撤销"; break;
         case ID_REDO:   enabled = g_ink.CanRedo(); ico = ICO_REDO; label = L"恢复"; break;
+        case ID_PAGE:
+            // 页码收进主条：图标是幻灯片网格，下面一行 “当前/总数”，点开是缩略图预览
+            active = g_slidePickOpen;
+            if (pst.slideCount > 0)
+                swprintf_s(pageLabel, L"%d/%d", pst.page, pst.slideCount);
+            else
+                swprintf_s(pageLabel, L"%d", pst.page);
+            label = pageLabel;
+            break;
         case ID_EXIT:   label = L"退出"; break;
         }
 
@@ -666,6 +731,7 @@ static void DrawMainBar()
         if (id == ID_MENU)            GlyphMenu(ib, enabled ? kInkWhite : kDim);
         else if (id == ID_ERASER)      GlyphEraser(ib, glyphColor);
         else if (id == ID_EXIT)        GlyphExit(ib, enabled ? kInkWhite : kDim);
+        else if (id == ID_PAGE)        GlyphSlides(ib, active ? kAccent : kInkWhite);
         else if (ico >= 0)             DrawIcon((active && icoOn >= 0) ? icoOn : ico, ib, alpha);
 
         TextIn(label, D2D1::RectF(r.left, r.top + 38, r.right, r.bottom - 2),
@@ -673,26 +739,24 @@ static void DrawMainBar()
     }
 }
 
-// ================= 左下/右下翻页 + 顶部索引芯片 =================
+// ================= 左右两角的 ‹ › 翻页胶囊（纯箭头、无页码）=================
 
-static void DrawCornerNav()
+static void DrawNavClusters()
 {
-    FillRound(g_prevRc, kBarBg, 23.f);
-    FillRound(g_nextRc, kBarBg, 23.f);
-    TextIn(L"‹  上一页", g_prevRc, kInkWhite, g_txt, -2.f);
-    TextIn(L"下一页  ›", g_nextRc, kInkWhite, g_txt, -2.f);
-}
+    for (int c = 0; c < 2; ++c) {
+        const D2D1_RECT_F& bg = g_navBg[c];
+        FillRound(bg, kBarBg, 23.f);
 
-static void DrawPageChip()
-{
-    const auto& st = g_probe.State();
-    FillRound(g_chipRc, kBarBg, 17.f);
-    wchar_t buf[48];
-    if (st.slideCount > 0)
-        swprintf_s(buf, L"第 %d / %d 页 · 索引", st.page, st.slideCount);
-    else
-        swprintf_s(buf, L"第 %d 页 · 索引", st.page);
-    TextIn(buf, g_chipRc, kInkWhite, g_txtSm, -1.f);
+        // 左右两半之间的细分隔线
+        const float midX = (bg.left + bg.right) * 0.5f;
+        g_brush->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.14f));
+        g_dc->DrawLine(D2D1::Point2F(midX, bg.top + 12.f),
+                       D2D1::Point2F(midX, bg.bottom - 12.f),
+                       g_brush.Get(), 1.4f);
+
+        GlyphChevron(g_navBtn[c * 2 + 0], /*left=*/true, kInkWhite);
+        GlyphChevron(g_navBtn[c * 2 + 1], /*left=*/false, kInkWhite);
+    }
 }
 
 // ================= 软笔弹出面板（硬笔/软笔、六色、粗细）=================
@@ -819,8 +883,7 @@ static void DrawChrome()
 {
     if (g_chrome.empty()) return;
     DrawMainBar();
-    DrawCornerNav();
-    DrawPageChip();
+    DrawNavClusters();
     if (g_panel == 1) DrawPenPanel();
     else if (g_panel == 2) DrawErasePanel();
 }
@@ -1309,6 +1372,8 @@ static void SyncOverlayToShow()
             UnregisterEditHotkeys();
             UnregisterFunctionHotkeys();
             g_live.clear();
+            slidepick::CloseIfOpen();   // 预览窗只服务于当前放映，退出一并关掉
+            g_slidePickOpen = false;
             ShowWindow(g_hwnd, SW_HIDE);
             g_visible = false;
             s_viewKey = 0;
@@ -1380,24 +1445,157 @@ static void ApplyUndoRedo(bool undo)
     LogF(L"[edit] %s一步，影响页 key=%lld", undo ? L"撤销" : L"重做", affected);
 }
 
-// “索引”芯片：列出全部页，点哪页用 COM 跳到哪页（SlideShowView.GotoSlide）
-static void OpenIndexMenu()
+// 页码按钮 -> 每页缩略图预览。缩略图是可再生成的缓存，放在 exe\cache\thumbs，
+// 按文稿 FullName 哈希分目录；meta.txt 记录“完整路径|页数|文件修改时间”，未变即复用。
+
+static unsigned long long Fnv1aW(const std::wstring& s)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t ch : s) {
+        h ^= static_cast<unsigned long long>(static_cast<unsigned>(ch));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::wstring HashHex16(unsigned long long v)
+{
+    wchar_t b[20];
+    swprintf_s(b, L"%016llx", v);
+    return b;
+}
+
+static std::wstring FileMtimeHex(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return L"0";
+    ULARGE_INTEGER li;
+    li.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    li.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    return HashHex16(li.QuadPart);
+}
+
+// meta 由本程序以 UTF-16LE（带 BOM）写入，这里直接按宽字符读回
+static std::wstring ReadMetaFile(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+
+    DWORD size = GetFileSize(h, nullptr);
+    if (size == INVALID_FILE_SIZE || size > 4096) { CloseHandle(h); return L""; }
+
+    std::string raw(size, '\0');
+    DWORD got = 0;
+    ReadFile(h, raw.data(), size, &got, nullptr);
+    CloseHandle(h);
+    raw.resize(got);
+
+    const bool bom = raw.size() >= 2 &&
+                     static_cast<unsigned char>(raw[0]) == 0xFF &&
+                     static_cast<unsigned char>(raw[1]) == 0xFE;
+    const size_t off = bom ? 2 : 0;
+    if (raw.size() < off + sizeof(wchar_t)) return L"";
+    return std::wstring(reinterpret_cast<const wchar_t*>(raw.data() + off),
+                        (raw.size() - off) / sizeof(wchar_t));
+}
+
+static void WriteMetaFile(const std::wstring& path, const std::wstring& text)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    const wchar_t bom = 0xFEFF;
+    DWORD wr = 0;
+    WriteFile(h, &bom, sizeof(bom), &wr, nullptr);
+    WriteFile(h, text.c_str(), static_cast<DWORD>(text.size() * sizeof(wchar_t)), &wr, nullptr);
+    CloseHandle(h);
+}
+
+static void DeleteSlidePngs(const std::wstring& dir)
+{
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((dir + L"\\slide_*.png").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+}
+
+static void OpenSlidePicker()
 {
     const auto& st = g_probe.State();
-    int n = st.slideCount;
-    if (n <= 0) n = std::max(1, st.page);
-    if (n <= 0) return;
+    if (!st.inShow) return;
 
-    std::vector<std::wstring> items;
-    items.reserve(static_cast<size_t>(n));
-    for (int i = 1; i <= n; ++i) {
-        wchar_t b[32];
-        swprintf_s(b, L"第 %d 页", i);
-        items.emplace_back(b);
+    const std::wstring pres = st.presName;
+    if (pres.empty()) {
+        MessageBoxW(g_hwnd, L"还没读到当前演示文稿，稍等片刻再点页码。",
+                    L"playback", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        return;
     }
 
-    const int sel = tray::PickFromMenu(items);   // 返回 1 基序号，0 = 取消
-    if (sel > 0) g_probe.GotoSlideIndex(sel);
+    const int expected = st.slideCount > 0 ? st.slideCount : std::max(1, st.page);
+
+    const std::wstring root = store::ExeDir() + L"\\cache\\thumbs";
+    store::EnsureDir(root);
+    const std::wstring dir = root + L"\\" + HashHex16(Fnv1aW(pres));
+    store::EnsureDir(dir);
+    const std::wstring metaPath = dir + L"\\meta.txt";
+
+    const std::wstring signature =
+        pres + L"|" + std::to_wstring(expected) + L"|" + FileMtimeHex(pres);
+
+    // 缓存命中：签名一致且最后一页 PNG 在位（中间缺页在构建列表时按存在性过滤）
+    bool fresh = false;
+    if (expected > 0 && ReadMetaFile(metaPath) == signature) {
+        const std::wstring last = dir + L"\\slide_" + std::to_wstring(expected) + L".png";
+        if (GetFileAttributesW(last.c_str()) != INVALID_FILE_ATTRIBUTES) fresh = true;
+    }
+
+    int total = expected;
+    if (!fresh) {
+        HCURSOR oldCur = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        DeleteSlidePngs(dir);
+        total = g_probe.ExportAllSlidePngs(dir, 320);   // 同步导出，期间显示等待光标
+        SetCursor(oldCur);
+        if (total <= 0) {
+            MessageBoxW(g_hwnd,
+                        L"PowerPoint 没能导出幻灯片预览图。\n"
+                        L"请确认文稿已保存、没有打开的模态对话框，然后重试。",
+                        L"playback", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            return;
+        }
+        WriteMetaFile(metaPath, signature);
+    }
+
+    std::vector<slidepick::Item> items;
+    items.reserve(static_cast<size_t>(total));
+    for (int i = 1; i <= total; ++i) {
+        const std::wstring png = dir + L"\\slide_" + std::to_wstring(i) + L".png";
+        if (GetFileAttributesW(png.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+
+        slidepick::Item it;
+        it.index = i;
+        it.pngPath = png;
+        wchar_t b[32];
+        swprintf_s(b, L"第 %d 页", i);
+        it.title = b;
+        items.push_back(std::move(it));
+    }
+
+    if (items.empty()) {
+        MessageBoxW(g_hwnd, L"没有可用的幻灯片预览图。", L"playback",
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        return;
+    }
+
+    g_slidePickOpen = true;
+    slidepick::Open(
+        g_hInst, g_hwnd, std::move(items), st.page,
+        [](int slideIndex) { g_probe.GotoSlideIndex(slideIndex); },
+        []() { g_slidePickOpen = false; Render(); });
 }
 
 static void OnToolbar(int id)
@@ -1476,7 +1674,7 @@ static void OnToolbar(int id)
 
     case ID_PREV: g_probe.PrevSlide(); break;
     case ID_NEXT: g_probe.NextSlide(); break;
-    case ID_PAGE: OpenIndexMenu(); break;
+    case ID_PAGE: OpenSlidePicker(); break;
 
     case ID_EXIT:
         // 一键退出 PowerPoint 全屏放映；playback 进程仍常驻托盘
