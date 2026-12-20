@@ -285,6 +285,8 @@ static int g_panel = 0;
 
 // 幻灯片缩略图预览窗是否打开（主条页码按钮的高亮态）
 static bool g_slidePickOpen = false;
+// 首次导出缩略图要同步跑几秒，COM 等待期间仍会派发消息，用它挡住重入
+static bool g_slideExporting = false;
 
 // 橡皮细/中/粗三档直径（物理 px），默认中档
 static const float kEraseWidth[3] = { 14.f, 30.f, 52.f };
@@ -1528,6 +1530,14 @@ static void OpenSlidePicker()
 {
     const auto& st = g_probe.State();
     if (!st.inShow) return;
+    if (g_slideExporting) return;   // 导出期间的再次点击/消息重入直接忽略
+
+    // 函数有多个提前返回，用 RAII 保证忙标志一定复位
+    struct BusyGuard {
+        bool& f;
+        explicit BusyGuard(bool& b) : f(b) { f = true; }
+        ~BusyGuard() { f = false; }
+    } busyGuard(g_slideExporting);
 
     const std::wstring pres = st.presName;
     if (pres.empty()) {

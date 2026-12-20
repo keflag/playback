@@ -443,8 +443,16 @@ void Open(HINSTANCE hInst, HWND owner,
         return;
     }
 
+    // 优先居中到 owner（批注浮层）所在显示器：放映可能在副屏，预览窗要跟过去
     RECT wa{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    HMONITOR mon = owner ? MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) : nullptr;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi))
+        wa = mi.rcWork;
+    else
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+
     const int W = std::min(kWinW, static_cast<int>(wa.right - wa.left) - 20);
     const int H = std::min(kWinH, static_cast<int>(wa.bottom - wa.top) - 20);
     const int x = wa.left + ((wa.right - wa.left) - W) / 2;
