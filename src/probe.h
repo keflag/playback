@@ -47,4 +47,5 @@ private:
     ProbeState m_s;
     IDispatch* m_app = nullptr;   // PowerPoint.Application
     HWND       m_frame = nullptr; // 挂上 NativeOM 的那个窗口
+    int        m_missingTicks = 0; // screenClass 连续缺失计数，用于退出防抖
 };

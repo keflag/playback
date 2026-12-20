@@ -420,11 +420,18 @@ void PptProbe::ReadPage()
 
 void PptProbe::Poll()
 {
+    // 主定时器 250ms 一拍；连续 3 拍（约 0.75s）找不到放映窗才认定真退出。
+    // 结束黑屏切窗、Alt-Tab、分辨率切换或 COM 瞬断时 screenClass 可能短暂消失，
+    // 若立刻清零页码/SlideID 并 Detach，浮层会提前隐藏存盘，再翻页时笔迹就接不上。
+    constexpr int kExitConfirmTicks = 3;
+
     HWND h = FindTopWindowByClass(L"screenClass");
     m_s.screenHwnd = h;
-    m_s.inShow = (h != nullptr);
 
     if (h) {
+        m_missingTicks = 0;
+        m_s.inShow = true;
+
         RECT rc{};
         if (::GetWindowRect(h, &rc)) m_s.screenRect = rc;
 
@@ -433,23 +440,42 @@ void PptProbe::Poll()
             s_wasShow = true;
             if (!m_app) Attach(h);          // 刚进放映立刻挂一次
         } else if (!m_app) {
-            // 挂不上就每 ~2s 重试一次（Poll 本身 400ms 一跳），别把日志刷满
+            // 挂不上就每 5 拍（约 1.25s）重试一次，别把日志刷满
             static int s_tick = 0;
             if (++s_tick % 5 == 0) Attach(h);
         }
         ReadPage();
-    } else {
-        if (s_wasShow) {
-            LogLine(L"[probe] screenClass 消失，退出放映");
-            s_wasShow = false;
-        }
-        s_lastPage = -1;
-        if (m_app) Detach();
-        m_s.page = 0;
-        m_s.slideId = 0;
-        m_s.click = 0;
-        m_s.clickCount = 0;
-        m_s.presName.clear();
-        m_s.status = L"未在放映（等待 screenClass…）";
+        return;
     }
+
+    // 本来就没在放映：维持轻量空闲态
+    if (!s_wasShow) {
+        m_s.inShow = false;
+        return;
+    }
+
+    ++m_missingTicks;
+    if (m_missingTicks < kExitConfirmTicks) {
+        // 退出防抖窗口内：仍按放映中处理，保留最后有效页码/SlideID/文稿名/COM，
+        // 浮层与当前页笔迹不拆，等下一拍 screenClass 回来即可无缝继续跟随。
+        m_s.inShow = true;
+        return;
+    }
+
+    LogLine(L"[probe] screenClass 持续消失，确认退出放映");
+    s_wasShow = false;
+    m_missingTicks = 0;
+    s_lastPage = -1;
+    if (m_app) Detach();
+    m_s.page = 0;
+    m_s.showPos = 0;
+    m_s.slideCount = 0;
+    m_s.atEnd = false;
+    m_s.slideId = 0;
+    m_s.click = 0;
+    m_s.clickCount = 0;
+    m_s.presName.clear();
+    m_s.screenHwnd = nullptr;
+    m_s.inShow = false;
+    m_s.status = L"未在放映（等待 screenClass…）";
 }
