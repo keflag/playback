@@ -1,41 +1,78 @@
-﻿# playback —— PowerPoint 放映批注浮层（C++ / Direct2D，非插件）
+﻿# playback —— PowerPoint 放映批注 + 课后回放（C++20 / Direct2D，非插件）
 
 > [!IMPORTANT]
 > 本项目部分代码使用了 AI 工具进行编写
 
-一个独立进程的透明置顶浮层：PowerPoint 进入放映时自动出现，退出放映自动收墨并保存。
-不注册 COM 加载项、不碰 PPT 文件、不依赖 VSTO / Qt / Python，因此不会被 PowerPoint 判定为插件。
+一个独立进程的透明置顶浮层：PowerPoint 进入放映时自动出现，可多指书写、撤销重做；下课后从**系统托盘**打开**独立回放窗口**，还原“PPT 当时讲到哪一页、动画放到第几步”，并叠加按时间生长的矢量笔迹。不录音、不注册 COM 加载项、不碰 PPT 文件、不依赖 VSTO / Qt / Python，因此不会被 PowerPoint 判定为插件。
 
-## 一、运行
+## 一、运行、数据目录与命令行
 
 ```
 build.bat                       # 调 MSVC 直接编译 -> build\playback.exe
-build\playback.exe              # 常驻后台，进放映自动接管
+build\playback.exe              # 常驻后台（只有托盘图标），进放映自动接管
 ```
 
-只需要它一直开着。开 PowerPoint → F5 放映 → 屏幕底部出现工具条 → 直接写；Esc 退出放映，笔迹按页存盘。
-程序只有这一个 exe（CRT 静态链接），没有配置文件、没有命令行参数。
+日常使用时，把 `playback.exe` 复制到一个**固定的安装文件夹**里运行即可：所有笔记与会话数据都写在 **exe 所在目录的 `notes\` 子目录**，拷贝整个文件夹就能带走（便携）。仓库根目录的 `playback.exe` + `notes\` 就是这种布局；开发时若直接运行 `build\playback.exe`，数据会对应写到 `build\notes\`（数据目录永远跟随“正在运行的那个 exe”）。
 
-exe 的清单（`src/app.manifest`）要求管理员权限，所以**每次启动都会弹 UAC**。这是刻意的：浮层与以管理员运行的 PowerPoint 处在同一完整性级别，`GetActiveObject` 才挂得上 ROT，否则表现就是"页码不跟着翻"。想开机自启又不想每次点确认，用「任务计划程序」勾选"以最高权限运行"，别放启动项。
+程序启动后没有主窗口，只在任务栏通知区域放一个托盘图标；开 PowerPoint → F5 放映 → 屏幕底部出现工具条 → 直接写，Esc 退出放映后笔迹按页存盘。
 
-## 二、功能（就是全部功能）
+exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动都会弹 UAC**。这是刻意的：浮层与以管理员运行的 PowerPoint 处在同一完整性级别，`GetActiveObject` 才挂得上 ROT，否则表现就是“页码不跟着翻”。想开机自启又不想每次点确认，用「任务计划程序」勾选“以最高权限运行”，别放启动项。
+
+命令行参数（一般用不到，主要用于直达回放/调试）：
+
+| 参数 | 作用 |
+|---|---|
+| 无 | 常驻后台 + 托盘，进放映自动出浮层 |
+| `--picker` | 启动后直接打开“回放笔记”会话选择器 |
+| `--play <会话目录>` | 直接打开某个会话目录（内含 `session.pb` 与 `frames\`）的回放窗 |
+
+## 二、功能总览
 
 | 功能 | 说明 |
 |---|---|
 | 多指/多笔书写 | 每个 `WM_POINTER` 指针独立一条笔迹，互不干扰；触摸、笔、鼠标统一管线 |
-| 自动跟随放映 | 探测 `screenClass` 窗口判定进出放映；浮层对齐放映窗口矩形 |
-| 自动翻页 | 每 400ms 读 `CurrentShowPosition` + `Slide.SlideID`，按 SlideID 分页存墨，来回翻页笔迹跟着走 |
-| 软笔（默认）/ 硬笔 | 粗细算法同鸿合白板：软笔 = 扁头笔尖（竖画 = 滑块值，横画约为竖画的 0.7，斜画介于两者之间）+ 快速挑笔时末尾收锋、慢速收笔圆钝；硬笔 = 圆头严格等宽。与书写速度（宽度）、硬件压力都无关 |
-| 粗细可调 | 底部滑块连续调节 4–56 px（即笔画主体宽度），F10 在 10/14/20/28/40 间循环 |
+| 自动跟随放映 | 探测 `screenClass` 窗口判定进出放映；浮层对齐放映窗口矩形，约 250ms 轮询一次 |
+| 自动翻页 | 读 `CurrentShowPosition` + `Slide.SlideID`，按 SlideID 分页存墨，来回翻页笔迹跟着走 |
+| PPT 动画步骤探测 | 后期绑定读 `SlideShowView.GetClickIndex()/GetClickCount()`，记录“这一页动画放到第几步”，供课后回放还原讲解进度 |
+| 软笔（默认）/ 硬笔 | 粗细算法同鸿合白板：软笔 = 扁头笔尖（竖画 = 滑块值，横画约为竖画的 0.7，斜画介于两者之间）+ 快速挑笔收锋；硬笔 = 圆头严格等宽。与书写速度（宽度）、硬件压力都无关 |
+| 粗细可调 | 底部滑块连续调节 4–56 px（笔画主体宽度），F10 在 10/14/20/28/40 间循环 |
 | 换颜色 | 红 / 蓝 / 绿 / 黄 / 黑 / 白 六色 |
-| 清页 | 只清当前页，立即落盘 |
-| 笔/穿透 | F8 或工具条「笔」键：关闭后所有输入透传给 PowerPoint（点超链接等） |
-| 笔迹回放 | 独立小窗（F7）：播放 / 暂停 / 重播 / 进度条，不占工具条；产品形态仍在调整 |
-| 落盘 | `%LOCALAPPDATA%\playback\<演示文稿名>.ink`，自有二进制格式，进出放映自动读写 |
+| 撤销 / 重做 | 工具条「撤销 / 重做」按钮，或放映期间的 `Ctrl+Z`、`Ctrl+Y`、`Ctrl+Shift+Z`；清页也能整批撤销。按钮在无可撤销动作时置灰 |
+| 清页 | 只清当前页，整批进入撤销栈可恢复；撤销/重做/清页都会立即存盘 |
+| 笔 / 穿透 | F8 或工具条「笔」键：关闭后所有输入透传给 PowerPoint（点超链接等） |
+| 放映内小回放 | F7 打开/隐藏当前页笔迹的迷你回放浮窗（保留的旧功能，与课后独立回放不是一回事） |
+| 课后独立回放 | 托盘「回放」打开会话选择器，再进独立回放窗：关键帧画面 + 页码/动画步骤指示 + 按时间生长的笔迹，支持播放/暂停、重播、1/2/4/8 倍速、拖拽进度 |
+| 系统托盘常驻 | 自绘图标；右键「打开笔记目录 / 回放 / 退出 playback」，左键双击 = 回放 |
+| 便携存储 + 迁移 | 数据全部在 exe 旁 `notes\`；首次启动自动把旧版 `%LOCALAPPDATA%\PptInk`、`%LOCALAPPDATA%\playback` 下的 `.ink` 无损迁入 |
+| 落盘格式 | 持久笔迹本 `book.ink`（INK1）；课堂会话 `session.pb`（PBS1）+ 关键帧 JPEG，均为自有二进制格式 |
 
-明确不做：橡皮擦、撤销、录音、手势、WPS 兼容、PPT 插件。
+明确**不做**：橡皮擦、**录音（刻意不录任何声音）**、手势、WPS 兼容、PPT 插件。
 
-## 三、笔迹渲染（鸿合白板算法）
+## 三、课后回放、会话与笔记存储
+
+目录布局（`<exe目录>` 即 `playback.exe` 所在文件夹）：
+
+```
+<exe目录>/notes/
+    <文稿名>/
+        book.ink                      该文稿跨多节课累积的持久笔迹本（INK1）
+        sessions/
+            <YYYYMMDD_HHMMSS>/        一次放映 = 一个会话目录
+                session.pb            时间轴 + 当次笔迹（PBS1）
+                frames/
+                    f000001.jpg        关键帧（翻页 / 动画步骤稳定后的 PPT 画面）
+                    f000002.jpg ...
+```
+
+- **录制内容（无音频）**：进入放映并拿到文稿名后创建会话；持续记录三类信息——① 状态事件：时间戳、页码、`SlideID`、动画 `clickIndex/clickCount`；② 关键帧事件：对应某张 `frames\fXXXXXX.jpg`；③ 当次新写的笔迹（带相对会话起点的毫秒时间戳）。退出放映或退出程序时写 `session.pb`。
+- **关键帧怎么抓**：优先用 `PrintWindow(PW_RENDERFULLCONTENT)` 只拍 PowerPoint 放映窗口本身（不含批注浮层）；失败时短暂隐藏浮层与 F7 小窗，用屏幕 DC 兜底截屏，再用 WIC 编码为宽 1280 的 JPEG。翻页/动画步骤变化并稳定约半秒后截帧（连续点击会不断推后，避免拍到动画中间态），另有约 20s 的定时兜底帧。
+- **会话选择器**：报表 ListView 列出 `notes\` 下全部会话，列为「上课时间 / 演示文稿 / 时长 / 笔迹 / 关键帧」；双击一行或点「播放回放」打开回放窗，「打开所在目录」在资源管理器中定位该会话文件夹。
+- **回放窗**：独立的 `ID2D1HwndRenderTarget` 自绘窗口，与主浮层的 DirectComposition 路径互不干扰。关键帧按时间切换，笔迹复用 `freehand.cpp` 的同一套轮廓算法、按起笔时间逐笔生长；左上角胶囊实时显示「第 N 页 · 动画步骤 K」（取 `t ≤ 当前播放位置` 的最新状态事件）；底部控制条支持播放/暂停、重播、倍速循环、可拖拽进度条与 `mm:ss / mm:ss` 时间，窗口可缩放，画面按 16:9 等比 letterbox，笔迹坐标随同一变换矩阵对齐关键帧。
+- **与 F7 小回放的区别**：F7 浮窗只在放映时重放“当前这一页”的笔迹绘制过程；课后回放是独立窗口，按整节课时间轴还原 PPT 关键帧、动画步骤和全部笔迹。
+- **旧数据迁移**：启动时 `store::MigrateOldNotes()` 扫描两个旧 `%LOCALAPPDATA%` 目录，把 `.ink` 按文稿词干迁入新布局；同名且同大小视为重复直接清理旧文件，同名但大小不同则另存为 `book-from-<旧目录>.ink`，绝不覆盖。
+- `notes/`、`build/`、`*.exe`、`*.log` 均已在 `.gitignore`，个人笔记与课堂数据不会进仓库。
+
+## 四、笔迹渲染（鸿合白板算法）
 
 笔迹 = 先把落点拟合成穿过每个落点的样条中心线，再沿中心线生成左右轮廓和圆端帽，拼成一圈闭合多边形后用 `ID2D1PathGeometry` + `D2D1_FILL_MODE_WINDING` 一次填充。骨架来自 [perfect-freehand](https://github.com/steveruizok/perfect-freehand)（MIT），宽度模型已整体替换，代码在 `src/freehand.cpp`。
 
@@ -51,49 +88,72 @@ exe 的清单（`src/app.manifest`）要求管理员权限，所以**每次启�
 
 输入侧两个曾经导致疙瘩/双笔的坑（已修）：
 
-- **历史帧顺序是倒的**：`GetPointerPenInfoHistory / GetPointerTouchInfoHistory / GetPointerInfoHistory` 返回数组第 0 行是**最新帧**（微软文档明确 "reverse chronological order"），必须从 `n-1` 往 `0` 遍历。之前正序追加，同一批合并点倒着连，快速书写时不断触发折返和转角帽。
+- **历史帧顺序是倒的**：`GetPointerPenInfoHistory / GetPointerTouchInfoHistory / GetPointerInfoHistory` 返回数组第 0 行是**最新帧**（微软文档明确 “reverse chronological order”），必须从 `n-1` 往 `0` 遍历。之前正序追加，同一批合并点倒着连，快速书写时不断触发折返和转角帽。
 - **兼容鼠标消息**：未开 `EnableMouseInPointer` 时，触摸/笔在部分机器上还会产生带 `0xFF515700` 签名的合成 `WM_LBUTTON*`，鼠标通道直接按 `GetMessageExtraInfo()` 签名丢弃，避免同一根手指建两条笔。
 - `WM_POINTERUP` 先追加最后一批历史帧再收尾，避免抬笔瞬间末点跳变。
 
-## 四、快捷键与工具条
+## 五、工具条、快捷键与系统托盘
 
-工具条在**屏幕底部居中**（考虑教师操作高度），平时半透明、命中区域才响应。
+工具条在**屏幕底部居中**（考虑教师操作高度），平时半透明、命中区域才响应。从左到右依次为：
 
-`P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 清页 | ×`（× 只退出程序，不影响放映）
+```
+P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | 重做 | 清页 | ×
+```
 
-| 键 | 作用 |
+| 键 / 操作 | 作用 |
 |---|---|
-| F7 | 显示/隐藏独立回放窗 |
+| F7 | 显示/隐藏“当前页笔迹”的放映内迷你回放窗 |
 | F8 | 笔 / 穿透 |
 | F9 | 软笔 / 硬笔 |
 | F10 | 粗细循环 |
 | F11 | 颜色循环 |
-| F12 | 退出程序 |
+| F12 | 退出程序（走结束会话 + 存盘的干净路径） |
+| Ctrl+Z | 撤销当前页一步（**仅放映期间注册**，退出放映自动注销，不抢其他软件快捷键） |
+| Ctrl+Y / Ctrl+Shift+Z | 重做当前页一步（同样仅放映期间生效） |
 
-## 五、实现要点（改代码前先看）
+系统托盘图标常驻（运行时用 32bpp DIB 手绘的蓝底白色播放三角，不依赖 `.ico` 资源）：
 
-- **代码地图**：`main.cpp` 窗口、工具条、输入、回放窗、落盘与主循环；`probe.cpp` 放映状态探测；`ink.cpp` 笔迹数据与二进制读写；`freehand.cpp` 轮廓算法。头文件与 cpp 同名。
-- **窗口**：`WS_POPUP + WS_EX_TOPMOST|TOOLWINDOW|NOACTIVATE|NOREDIRECTIONBITMAP`，DirectComposition + D2D，预乘 alpha。不抢焦点，放映中键盘仍归 PowerPoint。
+- **右键**：`打开笔记目录`（资源管理器打开 `notes\`）、`回放`（打开会话选择器）、`退出 playback`（等价 F12，先结束会话/存盘再退出）。
+- **左键双击**：直接打开回放选择器。
+- Windows 11 可能把新图标默认收进“隐藏的图标”溢出区，可把它拖到任务栏上常驻；资源管理器重启后会自动重建图标（监听 `TaskbarCreated`）。
+
+## 六、实现要点（改代码前先看）
+
+- **代码地图**（头文件与 cpp 同名）：
+  - `main.cpp`：主浮层窗口、工具条、指针输入、撤销/重做接线、会话录制接线、F7 小回放、生命周期与消息循环。
+  - `probe.cpp`：放映窗口探测、ROT/NativeOM 挂载、页码/SlideID/`GetClickIndex` 读取。
+  - `ink.cpp`：笔迹数据结构、INK1 二进制读写、每页撤销/重做动作栈。
+  - `freehand.cpp`：中心线拟合与轮廓几何（软笔/硬笔、收锋）。
+  - `store.cpp`：exe 旁 `notes\` 路径布局、旧数据迁移、资源管理器打开目录。
+  - `session.cpp`：PBS1 会话的录制器、序列化/反序列化、`ListSessions` 扫描。
+  - `capture.cpp`：`PrintWindow` 抓 PPT 窗 + 屏幕 DC 兜底，WIC 编码 JPEG。
+  - `player.cpp`：会话选择器（ListView 报表）与课后独立回放窗（D2D 自绘 + WIC 解码）。
+  - `tray.cpp`：托盘图标、右键菜单与 `TaskbarCreated` 重建。
+- **窗口**：主浮层 `WS_POPUP + WS_EX_TOPMOST|TOOLWINDOW|NOACTIVATE|NOREDIRECTIONBITMAP`，DirectComposition + D2D，预乘 alpha，不抢焦点，放映中键盘仍归 PowerPoint；课后回放窗与托盘宿主窗是另外的普通顶层窗，回放窗关闭不退出进程（主消息循环常驻）。
 - **输入**：未开 `EnableMouseInPointer`，鼠标走 `WM_MOUSE*`，触屏/笔走 `WM_POINTER*`（`lParam` 与 `ptPixelLocation` 都是屏幕坐标，要减浮层窗口原点 `g_winX/g_winY`）。多指用 pointer id 各自维护一条 `Stroke`。
-- **探测**：`EnumWindows` 找类名 `screenClass` 判放映；数据走 ROT：`CLSIDFromProgID("PowerPoint.Application")` → `GetActiveObject` → `IDispatch` 动态 Invoke 读 `ActivePresentation.SlideShowWindow.View.CurrentShowPosition`、`View.Slide.SlideID`、`ActivePresentation.FullName`。放映中 `AccessibleObjectFromWindow(OBJID_NATIVEOM)` 恒回 `E_FAIL 0x80004005`，只保留为兜底。
-- **D2D 坑**：`CreateBitmapFromDxgiSurface` 只给 `TARGET` 会返回 `E_INVALIDARG`，必须 `TARGET | CANNOT_DRAW`；交换链用 `B8G8R8A8_UNORM / ALPHA_MODE_PREMULTIPLIED / FLIP_SEQUENTIAL`。
-- **单实例**：`CreateMutexW("Local\\PlaybackOverlay_singleton")`，否则两个浮层叠画，症状是"一笔画出好几笔"。
-- **文稿名**：未保存文稿的 `Presentation.Name` 返回首张幻灯片标题（会变成"第 1 页"），必须优先用 `FullName` 取文件名。
-- **构建**：`build.bat` 保持 CRLF + ASCII；源文件列表是 `main/probe/ink/freehand` 四个 cpp，与 `CMakeLists.txt` 一致；`src/app.manifest` 通过 `/MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT` 并进 exe，改动后记得重编。
+- **探测**：`EnumWindows` 找类名 `screenClass` 判放映；数据优先走 ROT：`CLSIDFromProgID("PowerPoint.Application")` → `GetActiveObject` → `IDispatch` 动态 Invoke 读 `ActivePresentation.SlideShowWindow.View` 的 `CurrentShowPosition`、`Slide.SlideID`、`GetClickIndex()/GetClickCount()`、`ActivePresentation.FullName`。放映中 `AccessibleObjectFromWindow(OBJID_NATIVEOM)` 恒回 `E_FAIL 0x80004005`，只保留为兜底。
+- **数据格式（均锁版本 1，扩展字段需升版本并保留旧文件可读）**：
+  - INK1：`"INK1" | i32 ver | i32 pageCount`，每页 `i64 key | i32 strokeCount`，每笔记录模式/颜色/宽度/时间与逐点 `x,y,p,w,t`。撤销/重做栈只在内存，不写入 INK1。
+  - PBS1：`"PBS1" | i32 ver`，头部为长度前缀 UTF-8 字符串（会话 id、文稿名、完整路径）+ 起始 Unix 秒、屏幕宽高、时长；随后是状态/帧事件数组与“和 INK1 完全相同的单笔字节”。
+- **D2D 坑**：`CreateBitmapFromDxgiSurface` 只给 `TARGET` 会返回 `E_INVALIDARG`，必须 `TARGET | CANNOT_DRAW`；交换链用 `B8G8R8A8_UNORM / ALPHA_MODE_PREMULTIPLIED / FLIP_SEQUENTIAL`。包含 `windows.h` 前定义 `NOMINMAX`，否则 `std::min/max/clamp` 会被宏搞坏；含反斜杠的注释行尾不要留 `\`（会触发 C4010 行连接吞掉下行声明）。
+- **单实例**：`CreateMutexW("Local\\PlaybackOverlay_singleton")`，否则两个浮层叠画，症状是“一笔画出好几笔”。
+- **文稿名**：未保存文稿的 `Presentation.Name` 返回首张幻灯片标题（会变成“第 1 页”），必须优先用 `FullName` 取文件名，再用 `store::StemOf` 取词干。
+- **构建**：`build.bat` 保持 CRLF + ASCII，当前源文件清单为 `main probe ink freehand store session capture player tray` 九个 cpp，与 `CMakeLists.txt` 保持一致；`CMakeLists.txt` 额外链接 `windowscodecs`、`comctl32`（`build.bat` 主要靠各 cpp 内的 `#pragma comment(lib,...)`）。`src/app.manifest` 通过 `/MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT` 并进 exe，改动后记得重编。
 
-## 六、已知限制
+## 七、已知限制
 
 - 触摸一体机 / 压感笔真机尚未上机验证（本机只能注入鼠标）；算法已不依赖硬件压力值。
 - 鼠标调试通道：别的窗口抢焦点时 `SetCapture` 会断，一笔可能被拆成几段（真触摸走 pointer 通道，不受影响）。
 - 只做了单显示器、100% DPI 的坐标换算；多屏 / 高 DPI 需按 `GetDpiForWindow` 与显示器原点补齐。
 - 工具条可能与 PowerPoint 自带的底部悬浮导航条位置重叠。
-- 回放目前是"按笔的时间戳重放绘制过程"的独立小窗初版；用户所说的回放形态尚未最终定义，先不扩展。
+- 课后回放还原的是“关键帧位图 + 动画步骤序号 + 矢量笔迹”，**不是 PPT 原件**：不能在回放窗里继续操作 PPT，也不是逐帧录像；关键帧只在翻页/动画步骤稳定后和定时兜底时产生。按需求不录制声音。
+- 撤销/重做栈不跨重启：重启后历史栈清空（当前笔迹状态已落盘，不受影响）。
 - 进程以管理员运行（`requireAdministrator`），每次启动都要过 UAC；提权进程不收非提权进程的合成输入（`SendInput` 之类的模拟笔迹），真实触摸 / 笔 / 鼠标不受影响。
 
-## 七、日志
+## 八、日志
 
-每次启动覆盖写 exe 同目录的 `playback.log`（同时输出到 `OutputDebugString`）。关键行前缀：`[win]` 窗口与生命周期、`[gfx]` 图形初始化、`[probe]` 放映探测与页码、`[input]` 笔/穿透、`[ink]` 落笔与落盘、`[replay]` 回放、`[ui]` 工具条动作。
+每次启动覆盖写 exe 同目录的 `playback.log`（同时输出到 `OutputDebugString`）。关键行前缀：`[win]` 窗口与生命周期、`[gfx]` 图形初始化、`[probe]` 放映探测与页码/动画步骤、`[input]` 笔/穿透、`[ui]` 工具条动作、`[edit]` 撤销重做、`[ink]` 落笔与落盘、`[replay]` 放映内小回放、`[session]` 会话录制/抓帧、`[tray]` 托盘注册。
 
-## 八、许可证
+## 九、许可证
 
 本项目基于 [GNU Affero General Public License v3.0（AGPL-3.0）](LICENSE) 发布，完整协议文本见 [LICENSE](LICENSE)。
