@@ -489,9 +489,8 @@ static void DrawToolbar()
             TextIn(L"橡皮", r, g_eraserTool ? kInkWhite : kDim, g_txt);
         }
         else if (b.id == ID_UNDO || b.id == ID_REDO) {
-            // 没有可撤销/重做的动作时变灰，但仍占据布局，避免按钮左右跳动
-            const bool en = (b.id == ID_UNDO) ? g_ink.CanUndo(PageKey())
-                                              : g_ink.CanRedo(PageKey());
+            // 全局跨页栈：只要别的页还有动作也保持可点（点击后会询问是否跨页）
+            const bool en = (b.id == ID_UNDO) ? g_ink.CanUndo() : g_ink.CanRedo();
             TextIn(b.id == ID_UNDO ? L"撤销" : L"重做", r,
                    en ? kInkWhite : kDim, g_txtSm);
         }
@@ -960,37 +959,83 @@ static void SyncOverlayToShow()
         }
     } else {
         if (g_visible) {
-            // 先把本次放映的改动落盘，再把撤销/重做历史清空：
-            // 退出放映即视为提交，再次放映看到的旧批注是“已保存基线”，
-            // 不会被上一场遗留的撤销动作（尤其清页动作）一次性带走。
+            // 退出放映只落盘、隐藏浮层，撤销/重做历史保留在内存里：
+            // 同一进程再次进入同一文稿时，上次（含跨页）的动作仍可撤销/重做。
+            // 跨程序重启的历史不持久化；重启后由 Load + SeedBaseline 把现存笔迹
+            // 重建成干净的逐笔基线，不会复活旧的清页动作（避免 #17 的整页误清）。
             SaveIfDirty();
-            g_ink.ClearHistory();
             UnregisterEditHotkeys();
             UnregisterFunctionHotkeys();
             g_live.clear();
             ShowWindow(g_hwnd, SW_HIDE);
             g_visible = false;
             s_viewKey = 0;
-            LogLine(L"[win] 退出放映，浮层隐藏");
+            LogLine(L"[win] 退出放映，浮层隐藏（保留本次撤销历史）");
         }
     }
 }
 
 // ---------------------------------------------------------------- 工具条动作
 
-// 撤销/重做当前页：会改动已落盘内容，立即保存
+// 动作所属 ink key -> 真实页码：合成 key（page*1e6）直接解，SlideID 走 COM 反查
+static int PageIndexOfInkKey(long long key)
+{
+    if (key <= 0) return 0;
+    if (key >= 1000000LL && (key % 1000000LL) == 0)
+        return static_cast<int>(key / 1000000LL);
+    return g_probe.SlideIndexForId(key);
+}
+
+// 跨页撤销/重做后把 PowerPoint 跳到动作所在页，让用户立刻看到变化
+static void JumpToInkKey(long long key)
+{
+    const int idx = PageIndexOfInkKey(key);
+    if (idx > 0) g_probe.GotoSlideIndex(idx);
+}
+
+// 全局跨页撤销/重做：最近一步在当前页就直接做；在别的页先弹 Yes/No，
+// 选“否”严格取消本次操作（不回退去撤本页更早的动作）。会改动落盘内容，立即保存。
 static void ApplyUndoRedo(bool undo)
 {
-    const long long key = PageKey();
+    const long long cur = PageKey();
     // 页码/SlideID 尚未稳定（key=0）时不向未知页写撤销，避免误建/误清第 0 页
-    if (key == 0) return;
-    const bool changed = undo ? g_ink.Undo(key) : g_ink.Redo(key);
-    if (!changed) return;
+    if (cur == 0) return;
+
+    const long long target = undo ? g_ink.PeekUndoKey() : g_ink.PeekRedoKey();
+    if (target == 0) return;
+
+    if (target != cur) {
+        const int tp = PageIndexOfInkKey(target);
+        const int cp = PageIndexOfInkKey(cur);
+
+        std::wstring msg = undo ? L"最近一步撤销动作位于第 " : L"最近一步重做动作位于第 ";
+        msg += (tp > 0 ? std::to_wstring(tp) : std::wstring(L"?"));
+        msg += L" 页";
+        if (cp > 0) {
+            msg += L"（当前第 ";
+            msg += std::to_wstring(cp);
+            msg += L" 页）";
+        }
+        msg += undo ? L"。\n\n是否跨页撤销并跳转到该页？\n选“否”将取消本次撤销。"
+                    : L"。\n\n是否跨页重做并跳转到该页？\n选“否”将取消本次重做。";
+
+        const int ans = MessageBoxW(
+            g_hwnd, msg.c_str(), undo ? L"跨页撤销" : L"跨页重做",
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON1);
+        if (ans != IDYES) {
+            LogLine(L"[edit] 用户取消跨页撤销/重做");
+            return;
+        }
+    }
+
+    const long long affected = undo ? g_ink.Undo() : g_ink.Redo();
+    if (affected == 0) return;
 
     g_live.clear();
     g_dirty = true;
     SaveIfDirty();
-    LogLine(undo ? L"[edit] 撤销一步" : L"[edit] 重做一步");
+    if (affected != cur) JumpToInkKey(affected);
+    LogF(L"[edit] %s一步，影响页 key=%lld", undo ? L"撤销" : L"重做", affected);
 }
 
 static void OnToolbar(int id)
@@ -1348,6 +1393,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 } else {
                     LogLine(L"[ink] 暂无历史笔记，将新建 " + g_inkPath);
                 }
+
+                // 把载入的现存笔迹重建为干净的逐笔可撤销基线，打开时所在页排到栈顶
+                g_ink.SeedBaseline(PageKey());
                 g_dirty = false;
             }
 

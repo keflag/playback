@@ -180,6 +180,61 @@ std::wstring Hex8(unsigned v)
     return b;
 }
 
+// 调用无参方法（如 SlideShowView.Next / Previous / Exit）
+bool CallMethod0(IDispatch* d, const wchar_t* name)
+{
+    if (!d) return false;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    DISPPARAMS dp{};
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD,
+                           &dp, &v, nullptr, nullptr);
+    VariantClear(&v);
+    return SUCCEEDED(hr);
+}
+
+// 调用带一个整型参数的方法（如 SlideShowView.GotoSlide(index)）
+bool CallMethodI4(IDispatch* d, const wchar_t* name, int arg)
+{
+    if (!d) return false;
+    LPOLESTR n = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    if (FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id)))
+        return false;
+
+    VARIANT a;
+    VariantInit(&a);
+    a.vt = VT_I4;
+    a.lVal = arg;
+    DISPPARAMS dp{};
+    dp.rgvarg = &a;
+    dp.cArgs = 1;
+
+    VARIANT v;
+    VariantInit(&v);
+    HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_METHOD,
+                           &dp, &v, nullptr, nullptr);
+    VariantClear(&v);
+    return SUCCEEDED(hr);
+}
+
+// COM 通道不可用时的兜底：向前台（放映窗）发一个完整击键
+void SendKeyTap(WORD vk)
+{
+    INPUT in[2]{};
+    in[0].type = INPUT_KEYBOARD;
+    in[0].ki.wVk = vk;
+    in[1].type = INPUT_KEYBOARD;
+    in[1].ki.wVk = vk;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
 HWND FindTopWindowByClass(const wchar_t* cls)
 {
     struct Ctx { const wchar_t* cls; HWND found; } ctx{ cls, nullptr };
@@ -455,7 +510,9 @@ void PptProbe::Poll()
     }
 
     ++m_missingTicks;
-    if (m_missingTicks < kExitConfirmTicks) {
+    // 用户主动点了“退出放映”时不必再等防抖，一拍缺失即确认，让浮层尽快收起
+    const int needTicks = m_fastExit ? 1 : kExitConfirmTicks;
+    if (m_missingTicks < needTicks) {
         // 退出防抖窗口内：仍按放映中处理，保留最后有效页码/SlideID/文稿名/COM，
         // 浮层与当前页笔迹不拆，等下一拍 screenClass 回来即可无缝继续跟随。
         m_s.inShow = true;
@@ -465,6 +522,7 @@ void PptProbe::Poll()
     LogLine(L"[probe] screenClass 持续消失，确认退出放映");
     s_wasShow = false;
     m_missingTicks = 0;
+    m_fastExit = false;
     s_lastPage = -1;
     if (m_app) Detach();
     m_s.page = 0;
@@ -478,4 +536,108 @@ void PptProbe::Poll()
     m_s.screenHwnd = nullptr;
     m_s.inShow = false;
     m_s.status = L"未在放映（等待 screenClass…）";
+}
+
+// ---------------------------------------------------------------- 放映控制
+
+IDispatch* PptProbe::ActiveView()
+{
+    if (!m_app) return nullptr;
+
+    IDispatch* pres = nullptr;
+    IDispatch* ssw = nullptr;
+    IDispatch* view = nullptr;
+
+    if (!GetDisp(m_app, L"ActivePresentation", &pres) || !pres) return nullptr;
+    if (GetDisp(pres, L"SlideShowWindow", &ssw) && ssw) {
+        GetDisp(ssw, L"View", &view);   // 引用所有权转移给调用方
+        ssw->Release();
+    }
+    pres->Release();
+    return view;
+}
+
+bool PptProbe::NextSlide()
+{
+    IDispatch* view = ActiveView();
+    bool ok = false;
+    if (view) {
+        ok = CallMethod0(view, L"Next");
+        view->Release();
+    }
+    if (!ok) SendKeyTap(VK_RIGHT);   // 兜底：方向键右键同样是下一页/下一动画
+    return ok;
+}
+
+bool PptProbe::PrevSlide()
+{
+    IDispatch* view = ActiveView();
+    bool ok = false;
+    if (view) {
+        ok = CallMethod0(view, L"Previous");
+        view->Release();
+    }
+    if (!ok) SendKeyTap(VK_LEFT);
+    return ok;
+}
+
+bool PptProbe::GotoSlideIndex(int index)
+{
+    if (index <= 0) return false;
+    IDispatch* view = ActiveView();
+    bool ok = false;
+    if (view) {
+        ok = CallMethodI4(view, L"GotoSlide", index);
+        view->Release();
+    }
+    if (!ok)
+        LogLine(L"[probe] GotoSlide(" + std::to_wstring(index) + L") COM 调用失败");
+    return ok;
+}
+
+bool PptProbe::ExitShow()
+{
+    // 无论 COM 是否成功都进入快速退出确认，避免浮层在已退出的桌面上多停留
+    m_fastExit = true;
+
+    IDispatch* view = ActiveView();
+    bool ok = false;
+    if (view) {
+        ok = CallMethod0(view, L"Exit");
+        view->Release();
+    }
+    if (!ok) SendKeyTap(VK_ESCAPE);   // 兜底：Esc 退出全屏放映
+    LogLine(L"[probe] 用户请求退出放映");
+    return ok;
+}
+
+int PptProbe::SlideIndexForId(long long slideId)
+{
+    if (!m_app || slideId == 0) return 0;
+
+    IDispatch* pres = nullptr;
+    if (!GetDisp(m_app, L"ActivePresentation", &pres) || !pres) return 0;
+
+    int result = 0;
+    IDispatch* slides = nullptr;
+    if (GetDisp(pres, L"Slides", &slides) && slides) {
+        int count = 0;
+        GetInt(slides, L"Count", &count);
+        for (int i = 1; i <= count && result == 0; ++i) {
+            IDispatch* sl = nullptr;
+            if (!GetItem(slides, i, &sl) || !sl) continue;
+
+            int sid = 0;
+            if (GetInt(sl, L"SlideID", &sid) && static_cast<long long>(sid) == slideId) {
+                int idx = 0;
+                if (GetInt(sl, L"SlideIndex", &idx) && idx > 0) result = idx;
+                else result = i;   // 取不到 SlideIndex 时用集合序兜底
+            }
+            sl->Release();
+        }
+        slides->Release();
+    }
+
+    pres->Release();
+    return result;
 }

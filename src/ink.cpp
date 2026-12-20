@@ -13,92 +13,111 @@ void InkBook::AddStroke(long long key, Stroke s)
 {
     PageInk& pg = m_pages[key];
     pg.strokes.push_back(std::move(s));
-    // 新笔画会废掉撤销后的那条分支，和常见编辑器一致
-    pg.redoStack.clear();
-    pg.undoStack.push_back(EditAction{ false, {} });
+
+    // 新动作废掉整条 redo 分支（跨页全局一致），和常见编辑器一致
+    m_redo.clear();
+    m_undo.push_back(GAction{ key, EditAction{ false, {} } });
 }
 
 void InkBook::Clear(long long key)
 {
     auto it = m_pages.find(key);
-    if (it == m_pages.end()) return;
+    if (it == m_pages.end() || it->second.strokes.empty()) return;
+
+    GAction ga;
+    ga.key = key;
+    ga.act.clear = true;
+    ga.act.strokes = std::move(it->second.strokes);   // 被清的笔由撤销动作持有，不销毁
+    m_undo.push_back(std::move(ga));
+    m_redo.clear();
+}
+
+bool InkBook::CanUndo() const { return !m_undo.empty(); }
+bool InkBook::CanRedo() const { return !m_redo.empty(); }
+
+long long InkBook::PeekUndoKey() const { return m_undo.empty() ? 0 : m_undo.back().key; }
+long long InkBook::PeekRedoKey() const { return m_redo.empty() ? 0 : m_redo.back().key; }
+
+long long InkBook::Undo()
+{
+    if (m_undo.empty()) return 0;
+
+    GAction ga = std::move(m_undo.back());
+    m_undo.pop_back();
+
+    auto it = m_pages.find(ga.key);
+    if (it == m_pages.end()) { m_redo.push_back(std::move(ga)); return 0; }
     PageInk& pg = it->second;
-    if (pg.strokes.empty()) return;
 
-    EditAction a;
-    a.clear = true;
-    a.strokes = std::move(pg.strokes);   // 被清的笔由撤销动作持有，不销毁
-    pg.undoStack.push_back(std::move(a));
-    pg.redoStack.clear();
-}
-
-void InkBook::ClearHistory()
-{
-    // 只清动作栈，不动 strokes：退出放映后画面仍保留，再次进入可直接显示，
-    // 但撤销/重做基线重置为“当前已提交内容”，旧动作不能再跨放映回放。
-    for (auto& kv : m_pages) {
-        kv.second.undoStack.clear();
-        kv.second.redoStack.clear();
-    }
-}
-
-bool InkBook::CanUndo(long long key) const
-{
-    auto it = m_pages.find(key);
-    return it != m_pages.end() && !it->second.undoStack.empty();
-}
-
-bool InkBook::CanRedo(long long key) const
-{
-    auto it = m_pages.find(key);
-    return it != m_pages.end() && !it->second.redoStack.empty();
-}
-
-bool InkBook::Undo(long long key)
-{
-    auto it = m_pages.find(key);
-    if (it == m_pages.end()) return false;
-    PageInk& pg = it->second;
-    if (pg.undoStack.empty()) return false;
-
-    EditAction a = std::move(pg.undoStack.back());
-    pg.undoStack.pop_back();
-
-    if (a.clear) {
-        // 清页撤销：整批还原（清页之后新写的笔一定已先被 LIFO 撤销）
-        pg.strokes = std::move(a.strokes);
+    if (ga.act.clear) {
+        // 清页撤销：整批还原（清页之后新写的笔一定已先被全局 LIFO 撤销）
+        pg.strokes = std::move(ga.act.strokes);
     } else {
-        if (pg.strokes.empty()) { pg.redoStack.push_back(std::move(a)); return false; }
-        a.strokes.push_back(std::move(pg.strokes.back()));
+        if (pg.strokes.empty()) { m_redo.push_back(std::move(ga)); return 0; }
+        ga.act.strokes.push_back(std::move(pg.strokes.back()));
         pg.strokes.pop_back();
     }
 
-    pg.redoStack.push_back(std::move(a));
-    return true;
+    const long long key = ga.key;
+    m_redo.push_back(std::move(ga));
+    return key;
 }
 
-bool InkBook::Redo(long long key)
+long long InkBook::Redo()
 {
-    auto it = m_pages.find(key);
-    if (it == m_pages.end()) return false;
+    if (m_redo.empty()) return 0;
+
+    GAction ga = std::move(m_redo.back());
+    m_redo.pop_back();
+
+    auto it = m_pages.find(ga.key);
+    if (it == m_pages.end()) { m_undo.push_back(std::move(ga)); return 0; }
     PageInk& pg = it->second;
-    if (pg.redoStack.empty()) return false;
 
-    EditAction a = std::move(pg.redoStack.back());
-    pg.redoStack.pop_back();
-
-    if (a.clear) {
+    if (ga.act.clear) {
         // 重做清页：把当前整批笔收回动作持有，再清空文档
-        a.strokes = std::move(pg.strokes);
+        ga.act.strokes = std::move(pg.strokes);
         pg.strokes.clear();
     } else {
-        if (a.strokes.empty()) { pg.undoStack.push_back(std::move(a)); return false; }
-        pg.strokes.push_back(std::move(a.strokes.back()));
-        a.strokes.pop_back();
+        if (ga.act.strokes.empty()) { m_undo.push_back(std::move(ga)); return 0; }
+        pg.strokes.push_back(std::move(ga.act.strokes.back()));
+        ga.act.strokes.pop_back();
     }
 
-    pg.undoStack.push_back(std::move(a));
-    return true;
+    const long long key = ga.key;
+    m_undo.push_back(std::move(ga));
+    return key;
+}
+
+void InkBook::SeedBaseline(long long preferredKey)
+{
+    // 载入的磁盘基线没有（也不应反序列化）旧动作栈：按当前实际 strokes 重建一份
+    // 干净的“逐笔新增”历史。这样上次留下的笔迹在本次放映里也能撤销，同时不会复活
+    // 历史遗留的清页动作（#17 的整页误清）——清页结果已经体现在现存 strokes 里。
+    m_undo.clear();
+    m_redo.clear();
+
+    std::vector<long long> keys;
+    keys.reserve(m_pages.size());
+    for (const auto& kv : m_pages)
+        if (!kv.second.strokes.empty()) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
+
+    // 打开时所在页排到最后（= 栈顶），进放映后最先撤到的就是眼前这一页
+    if (preferredKey != 0) {
+        auto p = std::find(keys.begin(), keys.end(), preferredKey);
+        if (p != keys.end()) {
+            keys.erase(p);
+            keys.push_back(preferredKey);
+        }
+    }
+
+    // 每页内部严格按存储顺序压栈；全局跨页的真实先后在重启后无持久化，按 key 排序兜底
+    for (long long k : keys) {
+        const size_t n = m_pages[k].strokes.size();
+        for (size_t i = 0; i < n; ++i)
+            m_undo.push_back(GAction{ k, EditAction{ false, {} } });
+    }
 }
 
 bool InkBook::Empty(long long key)
@@ -111,6 +130,13 @@ size_t InkBook::Count(long long key)
 {
     auto it = m_pages.find(key);
     return it == m_pages.end() ? 0 : it->second.strokes.size();
+}
+
+void InkBook::ClearAll()
+{
+    m_pages.clear();
+    m_undo.clear();
+    m_redo.clear();
 }
 
 // ---------------------------------------------------------------- 存储
@@ -185,6 +211,8 @@ bool InkBook::Load(const std::wstring& path)
     // Load 语义是“用磁盘本替换当前文档”：先整体清空，绝不向已有页追加，
     // 否则重复载入会叠加笔迹，且旧撤销栈会和新载入的笔画错位配对。
     m_pages.clear();
+    m_undo.clear();
+    m_redo.clear();
 
     // 任何一处读错就整体放弃，半截数据比没有数据更糟
     for (int i = 0; i < pc; ++i) {

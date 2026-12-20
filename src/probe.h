@@ -38,14 +38,24 @@ public:
 
     const ProbeState& State() const { return m_s; }
 
+    // —— 放映控制（工具条两角翻页 / 退出放映 / 跨页撤销后跳转到动作所在页）——
+    // 优先走 SlideShowView 的 COM 方法；COM 不可用时翻页/退出回退为向前台放映窗发按键。
+    bool PrevSlide();
+    bool NextSlide();
+    bool GotoSlideIndex(int index);   // 1 基真实页序（SlideIndex）
+    bool ExitShow();                  // 退出全屏放映（不是退出 playback 进程）
+    int  SlideIndexForId(long long slideId);  // SlideID -> SlideIndex，取不到返回 0
+
 private:
     bool AttachRot();
     void Attach(HWND hint);
     void Detach();
     void ReadPage();
+    IDispatch* ActiveView();          // 当前 SlideShowWindow.View，AddRef 所有权移交调用方
 
     ProbeState m_s;
     IDispatch* m_app = nullptr;   // PowerPoint.Application
     HWND       m_frame = nullptr; // 挂上 NativeOM 的那个窗口
     int        m_missingTicks = 0; // screenClass 连续缺失计数，用于退出防抖
+    bool       m_fastExit = false;  // 用户主动点了“退出放映”，下一轮缺失快速确认
 };

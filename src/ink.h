@@ -46,7 +46,7 @@ struct Stroke
 };
 
 // 一次可撤销的编辑动作（只存在于内存，不写进 .ink）：
-//   clear=false —— 抬笔新增的一笔，撤销时把文档末笔收进 strokes；
+//   clear=false —— 抬笔新增的一笔，撤销时把该页末笔收进 strokes；
 //   clear=true  —— 清页，strokes 持有被清掉的整批笔，撤销时整批还回。
 struct EditAction
 {
@@ -54,11 +54,17 @@ struct EditAction
     std::vector<Stroke> strokes;
 };
 
+// 全局动作：带上所属页 key。撤销/重做跨所有页按严格全局时间序排成一条栈，
+// 这样才能支持“最近一步在别的页”时的跨页撤销/重做。
+struct GAction
+{
+    long long key = 0;
+    EditAction act;
+};
+
 struct PageInk
 {
     std::vector<Stroke> strokes;
-    std::vector<EditAction> undoStack;   // 栈顶 = 最近一次可撤销动作
-    std::vector<EditAction> redoStack;   // 撤销后可重做的动作
 };
 
 class InkBook
@@ -67,24 +73,31 @@ public:
     // key 优先取 SlideID（跨重排稳定），读不到时上层退回页码
     PageInk& Page(long long key);
 
-    void AddStroke(long long key, Stroke s);  // 抬笔并入：清空 redo，压入新增动作
-    void Clear(long long key);                // 可撤销的清页（整批移入撤销栈）
-    bool Undo(long long key);                 // 撤销一步，文档有变化返回 true
-    bool Redo(long long key);                 // 重做一步
-    bool CanUndo(long long key) const;
-    bool CanRedo(long long key) const;
+    void AddStroke(long long key, Stroke s);  // 抬笔并入：清空全局 redo，压入新增动作
+    void Clear(long long key);                // 可撤销的清页（整批移入全局栈）
+
+    // 全局跨页撤销/重做。返回本次动作所属页 key；没有可做的动作返回 0。
+    // 严格全局 LIFO：调用方应先用 Peek*Key 看目标页，跨页时弹框询问，确认后再 Undo/Redo。
+    long long Undo();
+    long long Redo();
+    long long PeekUndoKey() const;
+    long long PeekRedoKey() const;
+    bool CanUndo() const;
+    bool CanRedo() const;
+
+    // 从当前各页 strokes 重建一份“逐笔新增”基线历史（通常在 Load 之后调用），
+    // 让上次留下/载入的笔迹也能撤销。preferredKey 所在页排到栈顶（打开时所见页优先）。
+    void SeedBaseline(long long preferredKey = 0);
 
     bool Empty(long long key);
     size_t Count(long long key);
 
     bool Save(const std::wstring& path) const;
     bool Load(const std::wstring& path);
-    void ClearAll() { m_pages.clear(); }
-
-    // 退出一次放映时调用：笔迹全部保留，但清空各页撤销/重做历史。
-    // 再次放映即从已落盘基线开始，上一场的撤销动作不会跨放映误删整页。
-    void ClearHistory();
+    void ClearAll();
 
 private:
     std::unordered_map<long long, PageInk> m_pages;
+    std::vector<GAction> m_undo;   // 栈顶 = 全局最近一次动作
+    std::vector<GAction> m_redo;
 };
