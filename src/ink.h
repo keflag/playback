@@ -79,6 +79,10 @@ public:
     bool Load(const std::wstring& path);
     void ClearAll() { m_pages.clear(); }
 
+    // 退出一次放映时调用：笔迹全部保留，但清空各页撤销/重做历史。
+    // 再次放映即从已落盘基线开始，上一场的撤销动作不会跨放映误删整页。
+    void ClearHistory();
+
 private:
     std::unordered_map<long long, PageInk> m_pages;
 };

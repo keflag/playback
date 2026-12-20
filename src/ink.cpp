@@ -32,6 +32,16 @@ void InkBook::Clear(long long key)
     pg.redoStack.clear();
 }
 
+void InkBook::ClearHistory()
+{
+    // 只清动作栈，不动 strokes：退出放映后画面仍保留，再次进入可直接显示，
+    // 但撤销/重做基线重置为“当前已提交内容”，旧动作不能再跨放映回放。
+    for (auto& kv : m_pages) {
+        kv.second.undoStack.clear();
+        kv.second.redoStack.clear();
+    }
+}
+
 bool InkBook::CanUndo(long long key) const
 {
     auto it = m_pages.find(key);
@@ -171,6 +181,10 @@ bool InkBook::Load(const std::wstring& path)
         fclose(f);
         return false;
     }
+
+    // Load 语义是“用磁盘本替换当前文档”：先整体清空，绝不向已有页追加，
+    // 否则重复载入会叠加笔迹，且旧撤销栈会和新载入的笔画错位配对。
+    m_pages.clear();
 
     // 任何一处读错就整体放弃，半截数据比没有数据更糟
     for (int i = 0; i < pc; ++i) {

@@ -1113,7 +1113,11 @@ static void SyncOverlayToShow()
         }
     } else {
         if (g_visible) {
+            // 先把本次放映的改动落盘，再把撤销/重做历史清空：
+            // 退出放映即视为提交，再次放映看到的旧批注是“已保存基线”，
+            // 不会被上一场遗留的撤销动作（尤其清页动作）一次性带走。
             SaveIfDirty();
+            g_ink.ClearHistory();
             StopReplay();
             UnregisterEditHotkeys();
             if (g_rwnd && IsWindowVisible(g_rwnd)) {
@@ -1134,6 +1138,8 @@ static void SyncOverlayToShow()
 static void ApplyUndoRedo(bool undo)
 {
     const long long key = PageKey();
+    // 页码/SlideID 尚未稳定（key=0）时不向未知页写撤销，避免误建/误清第 0 页
+    if (key == 0) return;
     const bool changed = undo ? g_ink.Undo(key) : g_ink.Redo(key);
     if (!changed) return;
 
@@ -1483,7 +1489,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_ink.ClearAll();
                 g_live.clear();
                 StopReplay();
-                if (g_ink.Load(g_inkPath)) LogLine(L"[ink] 已载入 " + g_inkPath);
+
+                const bool fileExisted =
+                    GetFileAttributesW(g_inkPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+                if (g_ink.Load(g_inkPath)) {
+                    LogLine(L"[ink] 已载入 " + g_inkPath);
+                } else if (fileExisted) {
+                    // 文件存在却解析失败（旧格式/损坏/被占用）：先隔离备份，
+                    // 绝不让随后空内存的第一次 Save 直接覆盖用户的历史笔记。
+                    const std::wstring bak =
+                        g_inkPath + L".corrupt-" + sess::NewSessionId() + L".ink";
+                    if (MoveFileExW(g_inkPath.c_str(), bak.c_str(), MOVEFILE_COPY_ALLOWED))
+                        LogLine(L"[ink] 历史笔记无法解析，已备份为 " + bak);
+                    else
+                        LogLine(L"[ink] 历史笔记无法解析且备份失败 " + g_inkPath);
+                } else {
+                    LogLine(L"[ink] 暂无历史笔记，将新建 " + g_inkPath);
+                }
                 g_dirty = false;
             }
 
