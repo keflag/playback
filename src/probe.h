@@ -17,7 +17,10 @@ struct ProbeState
     bool         inShow = false;      // screenClass 窗口存在 = 正在放映
     HWND         screenHwnd = nullptr;
     RECT         screenRect{};        // 放映窗口矩形，浮层按它对齐
-    int          page = 0;            // 1 基；0 表示还没读到
+    int          page = 0;            // 1 基真实页序（优先 Slide.SlideIndex）；0 表示还没读到
+    int          showPos = 0;         // CurrentShowPosition 原值；结束黑屏时可能 = 总页数+1
+    int          slideCount = 0;      // 文稿总页数（Slides.Count）
+    bool         atEnd = false;       // 正停在“放映结束，单击退出”黑屏（ShowPosition=Count+1）
     int          slideId = 0;         // Slide.SlideID，跨重排稳定
     int          click = 0;           // 当前页动画/分步的点击序号（SlideShowView.GetClickIndex）
     int          clickCount = 0;      // 当前页动画点击总数（GetClickCount）

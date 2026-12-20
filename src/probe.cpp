@@ -11,7 +11,8 @@ namespace {
 
 bool  s_wasShow = false;   // 上一轮是否在放映，只在状态翻转时写日志
 int   s_failLog = 0;       // 失败日志限流，避免每 400ms 刷一条
-int   s_lastPage = -1;     // 上次记录的页码，只在翻页时写日志
+int   s_clickLog = 0;      // GetClickIndex/Count 失败日志单独限流
+int   s_lastPage = -1;     // 上次记录的（归一化）页码，只在翻页时写日志
 
 // 取对象属性（PROPERTYGET），结果必须是 VT_DISPATCH
 bool GetDisp(IDispatch* d, const wchar_t* name, IDispatch** out)
@@ -95,8 +96,9 @@ bool GetInt(IDispatch* d, const wchar_t* name, int* out, VARTYPE* vtOut = nullpt
 
 // 调用无参方法取整数（如 SlideShowView.GetClickIndex）。
 // 这些成员在类型库里是方法（DISPATCH_METHOD），和上面的属性 get 分开走。
-bool CallInt0(IDispatch* d, const wchar_t* name, int* out)
+bool CallInt0(IDispatch* d, const wchar_t* name, int* out, HRESULT* hrOut = nullptr)
 {
+    if (hrOut) *hrOut = E_FAIL;
     if (!d || !out) return false;
     LPOLESTR n = const_cast<LPOLESTR>(name);
     DISPID id = DISPID_UNKNOWN;
@@ -109,6 +111,7 @@ bool CallInt0(IDispatch* d, const wchar_t* name, int* out)
     HRESULT hr = d->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT,
                            DISPATCH_METHOD | DISPATCH_PROPERTYGET,
                            &dp, &v, nullptr, nullptr);
+    if (hrOut) *hrOut = hr;
     bool ok = false;
     if (SUCCEEDED(hr)) {
         if (v.vt == VT_I4)       { *out = static_cast<int>(v.lVal);   ok = true; }
@@ -305,8 +308,10 @@ void PptProbe::ReadPage()
     IDispatch* pres = nullptr;
     IDispatch* ssw = nullptr;
     IDispatch* view = nullptr;
-    int pos = 0;
+    int pos = 0;        // CurrentShowPosition 原值；结束黑屏时可能 = 总页数+1
     int sid = 0;
+    int sidx = 0;       // Slide.SlideIndex，文稿中的真实页序
+    int slideCount = 0;  // Slides.Count
     bool ok = false;
 
     if (GetDisp(m_app, L"ActivePresentation", &pres) && pres) {
@@ -322,25 +327,64 @@ void PptProbe::ReadPage()
                 LogLine(L"[probe] 演示文稿(Name)=" + nm);
             }
         }
+
+        // 总页数：用来识别结束黑屏那个 Count+1 的“幻影页码”
+        IDispatch* slides = nullptr;
+        if (GetDisp(pres, L"Slides", &slides) && slides) {
+            if (GetInt(slides, L"Count", &slideCount)) m_s.slideCount = slideCount;
+            slides->Release();
+        }
+
         if (GetDisp(pres, L"SlideShowWindow", &ssw) && ssw) {
             if (GetDisp(ssw, L"View", &view) && view) {
                 VARTYPE vt = VT_EMPTY;
-                if (GetInt(view, L"CurrentShowPosition", &pos, &vt)) {
-                    m_s.page = pos;
-                    ok = true;
-                } else if (s_failLog < 6) {
+                const bool posOk = GetInt(view, L"CurrentShowPosition", &pos, &vt);
+                if (posOk) m_s.showPos = pos;
+                else if (s_failLog < 6) {
                     LogLine(L"[probe] CurrentShowPosition 读取失败 vt=" + std::to_wstring(vt));
                     ++s_failLog;
                 }
+
                 IDispatch* slide = nullptr;
                 if (GetDisp(view, L"Slide", &slide) && slide) {
                     if (GetInt(slide, L"SlideID", &sid)) m_s.slideId = sid;
+                    // 结束黑屏时 View.Slide 仍返回最后一张幻灯片，所以 SlideIndex 比
+                    // CurrentShowPosition（此时为 Count+1）更适合作为真实页码
+                    GetInt(slide, L"SlideIndex", &sidx);
                     slide->Release();
                 }
+
+                // 结束黑屏：位置达到 Count+1；从黑屏翻回末页时 pos 回到 Count，自动解除
+                if (slideCount > 0 && posOk && pos >= slideCount + 1) m_s.atEnd = true;
+                else if (posOk && slideCount > 0 && pos <= slideCount) m_s.atEnd = false;
+
+                // 归一化页码：优先 SlideIndex；取不到再用 ShowPosition，并把 Count+1 夹回末页
+                int canonical = 0;
+                if (sidx > 0) {
+                    canonical = sidx;
+                } else if (posOk && pos > 0) {
+                    canonical = (slideCount > 0 && pos > slideCount) ? slideCount : pos;
+                }
+                if (canonical > 0) {
+                    m_s.page = canonical;
+                    ok = true;
+                }
+
                 // 动画/分步状态：同一页内每点一次鼠标 click 递增，回放才能还原“讲到第几个动画”
                 int click = 0, clickCount = 0;
-                if (CallInt0(view, L"GetClickIndex", &click)) m_s.click = click;
-                if (CallInt0(view, L"GetClickCount", &clickCount)) m_s.clickCount = clickCount;
+                HRESULT hrClick = S_OK, hrCount = S_OK;
+                if (CallInt0(view, L"GetClickIndex", &click, &hrClick)) {
+                    m_s.click = click;
+                } else if (s_clickLog < 4) {
+                    LogLine(L"[probe] GetClickIndex 失败 hr=0x" + Hex8(static_cast<unsigned>(hrClick)));
+                    ++s_clickLog;
+                }
+                if (CallInt0(view, L"GetClickCount", &clickCount, &hrCount)) {
+                    m_s.clickCount = clickCount;
+                } else if (s_clickLog < 8) {
+                    LogLine(L"[probe] GetClickCount 失败 hr=0x" + Hex8(static_cast<unsigned>(hrCount)));
+                    ++s_clickLog;
+                }
                 view->Release();
             } else if (s_failLog < 3) {
                 LogLine(L"[probe] SlideShowWindow 上取不到 View");
@@ -359,12 +403,17 @@ void PptProbe::ReadPage()
 
     if (ok) {
         s_failLog = 0;
-        m_s.status = L"放映中：第 " + std::to_wstring(pos) +
+        m_s.status = L"放映中：第 " + std::to_wstring(m_s.page) +
                      L" 页 / SlideID=" + std::to_wstring(m_s.slideId);
-        if (pos != s_lastPage) {
-            s_lastPage = pos;
-            LogLine(L"[probe] 当前页=" + std::to_wstring(pos) +
-                    L"  SlideID=" + std::to_wstring(m_s.slideId));
+        if (m_s.atEnd) m_s.status += L"（放映结束黑屏）";
+
+        if (m_s.page != s_lastPage) {
+            s_lastPage = m_s.page;
+            std::wstring line = L"[probe] 当前页=" + std::to_wstring(m_s.page) +
+                                L"  SlideID=" + std::to_wstring(m_s.slideId);
+            if (pos != m_s.page) line += L"  ShowPos=" + std::to_wstring(pos);
+            if (m_s.atEnd) line += L"  [结束黑屏]";
+            LogLine(line);
         }
     }
 }

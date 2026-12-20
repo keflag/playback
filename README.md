@@ -32,7 +32,7 @@ exe 清单（`src/app.manifest`）要求管理员权限，所以**每次启动�
 |---|---|
 | 多指/多笔书写 | 每个 `WM_POINTER` 指针独立一条笔迹，互不干扰；触摸、笔、鼠标统一管线 |
 | 自动跟随放映 | 探测 `screenClass` 窗口判定进出放映；浮层对齐放映窗口矩形，约 250ms 轮询一次 |
-| 自动翻页 | 读 `CurrentShowPosition` + `Slide.SlideID`，按 SlideID 分页存墨，来回翻页笔迹跟着走 |
+| 自动翻页 | 以 `Slide.SlideIndex` 归一化真实页码（结束黑屏的 `CurrentShowPosition=总页数+1` 会被夹回末页），按稳定的 `Slide.SlideID` 分页存墨，来回翻页笔迹跟着走 |
 | PPT 动画步骤探测 | 后期绑定读 `SlideShowView.GetClickIndex()/GetClickCount()`，记录“这一页动画放到第几步”，供课后回放还原讲解进度 |
 | 软笔（默认）/ 硬笔 | 粗细算法同鸿合白板：软笔 = 扁头笔尖（竖画 = 滑块值，横画约为竖画的 0.7，斜画介于两者之间）+ 快速挑笔收锋；硬笔 = 圆头严格等宽。与书写速度（宽度）、硬件压力都无关 |
 | 粗细可调 | 底部滑块连续调节 4–56 px（笔画主体宽度），F10 在 10/14/20/28/40 间循环 |
@@ -131,7 +131,7 @@ P页 | 笔 | ● ● ● ● ● ● | 粗细滑块 | 软笔/硬笔 | 撤销 | �
   - `tray.cpp`：托盘图标、右键菜单与 `TaskbarCreated` 重建。
 - **窗口**：主浮层 `WS_POPUP + WS_EX_TOPMOST|TOOLWINDOW|NOACTIVATE|NOREDIRECTIONBITMAP`，DirectComposition + D2D，预乘 alpha，不抢焦点，放映中键盘仍归 PowerPoint；课后回放窗与托盘宿主窗是另外的普通顶层窗，回放窗关闭不退出进程（主消息循环常驻）。
 - **输入**：未开 `EnableMouseInPointer`，鼠标走 `WM_MOUSE*`，触屏/笔走 `WM_POINTER*`（`lParam` 与 `ptPixelLocation` 都是屏幕坐标，要减浮层窗口原点 `g_winX/g_winY`）。多指用 pointer id 各自维护一条 `Stroke`。
-- **探测**：`EnumWindows` 找类名 `screenClass` 判放映；数据优先走 ROT：`CLSIDFromProgID("PowerPoint.Application")` → `GetActiveObject` → `IDispatch` 动态 Invoke 读 `ActivePresentation.SlideShowWindow.View` 的 `CurrentShowPosition`、`Slide.SlideID`、`GetClickIndex()/GetClickCount()`、`ActivePresentation.FullName`。放映中 `AccessibleObjectFromWindow(OBJID_NATIVEOM)` 恒回 `E_FAIL 0x80004005`，只保留为兜底。
+- **探测**：`EnumWindows` 找类名 `screenClass` 判放映；数据优先走 ROT：`CLSIDFromProgID("PowerPoint.Application")` → `GetActiveObject` → `IDispatch` 动态 Invoke 读 `ActivePresentation.Slides.Count`、`ActivePresentation.SlideShowWindow.View` 的 `CurrentShowPosition`、`Slide.SlideIndex/SlideID`、`GetClickIndex()/GetClickCount()`、`ActivePresentation.FullName`；页码以 `SlideIndex` 为准并识别结束黑屏的 `Count+1`。放映中 `AccessibleObjectFromWindow(OBJID_NATIVEOM)` 恒回 `E_FAIL 0x80004005`，只保留为兜底。
 - **数据格式（均锁版本 1，扩展字段需升版本并保留旧文件可读）**：
   - INK1：`"INK1" | i32 ver | i32 pageCount`，每页 `i64 key | i32 strokeCount`，每笔记录模式/颜色/宽度/时间与逐点 `x,y,p,w,t`。撤销/重做栈只在内存，不写入 INK1。
   - PBS1：`"PBS1" | i32 ver`，头部为长度前缀 UTF-8 字符串（会话 id、文稿名、完整路径）+ 起始 Unix 秒、屏幕宽高、时长；随后是状态/帧事件数组与“和 INK1 完全相同的单笔字节”。
