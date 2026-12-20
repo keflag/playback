@@ -1,4 +1,4 @@
-﻿# PptInk —— PowerPoint 放映批注浮层（C++ / Direct2D，非插件）
+﻿# playback —— PowerPoint 放映批注浮层（C++ / Direct2D，非插件）
 
 一个独立进程的透明置顶浮层：PowerPoint 进入放映时自动出现，退出放映自动收墨并保存。
 不注册 COM 加载项、不碰 PPT 文件、不依赖 VSTO / Qt / Python，因此不会被 PowerPoint 判定为插件。
@@ -6,8 +6,8 @@
 ## 一、运行
 
 ```
-build.bat                       # 调 MSVC 直接编译 -> build\anno_phase0.exe
-build\anno_phase0.exe           # 常驻后台，进放映自动接管
+build.bat                       # 调 MSVC 直接编译 -> build\playback.exe
+build\playback.exe              # 常驻后台，进放映自动接管
 ```
 
 只需要它一直开着。开 PowerPoint → F5 放映 → 屏幕底部出现工具条 → 直接写；Esc 退出放映，笔迹按页存盘。
@@ -28,7 +28,7 @@ exe 的清单（`src/app.manifest`）要求管理员权限，所以**每次启�
 | 清页 | 只清当前页，立即落盘 |
 | 笔/穿透 | F8 或工具条「笔」键：关闭后所有输入透传给 PowerPoint（点超链接等） |
 | 笔迹回放 | 独立小窗（F7）：播放 / 暂停 / 重播 / 进度条，不占工具条；产品形态仍在调整 |
-| 落盘 | `%LOCALAPPDATA%\PptInk\<演示文稿名>.ink`，自有二进制格式，进出放映自动读写 |
+| 落盘 | `%LOCALAPPDATA%\playback\<演示文稿名>.ink`，自有二进制格式，进出放映自动读写 |
 
 明确不做：橡皮擦、撤销、录音、手势、WPS 兼容、PPT 插件。
 
@@ -74,7 +74,7 @@ exe 的清单（`src/app.manifest`）要求管理员权限，所以**每次启�
 - **输入**：未开 `EnableMouseInPointer`，鼠标走 `WM_MOUSE*`，触屏/笔走 `WM_POINTER*`（`lParam` 与 `ptPixelLocation` 都是屏幕坐标，要减浮层窗口原点 `g_winX/g_winY`）。多指用 pointer id 各自维护一条 `Stroke`。
 - **探测**：`EnumWindows` 找类名 `screenClass` 判放映；数据走 ROT：`CLSIDFromProgID("PowerPoint.Application")` → `GetActiveObject` → `IDispatch` 动态 Invoke 读 `ActivePresentation.SlideShowWindow.View.CurrentShowPosition`、`View.Slide.SlideID`、`ActivePresentation.FullName`。放映中 `AccessibleObjectFromWindow(OBJID_NATIVEOM)` 恒回 `E_FAIL 0x80004005`，只保留为兜底。
 - **D2D 坑**：`CreateBitmapFromDxgiSurface` 只给 `TARGET` 会返回 `E_INVALIDARG`，必须 `TARGET | CANNOT_DRAW`；交换链用 `B8G8R8A8_UNORM / ALPHA_MODE_PREMULTIPLIED / FLIP_SEQUENTIAL`。
-- **单实例**：`CreateMutexW("Local\\PptInkOverlay_singleton")`，否则两个浮层叠画，症状是"一笔画出好几笔"。
+- **单实例**：`CreateMutexW("Local\\PlaybackOverlay_singleton")`，否则两个浮层叠画，症状是"一笔画出好几笔"。
 - **文稿名**：未保存文稿的 `Presentation.Name` 返回首张幻灯片标题（会变成"第 1 页"），必须优先用 `FullName` 取文件名。
 - **构建**：`build.bat` 保持 CRLF + ASCII；源文件列表是 `main/probe/ink/freehand` 四个 cpp，与 `CMakeLists.txt` 一致；`src/app.manifest` 通过 `/MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT` 并进 exe，改动后记得重编。
 
@@ -89,4 +89,4 @@ exe 的清单（`src/app.manifest`）要求管理员权限，所以**每次启�
 
 ## 七、日志
 
-每次启动覆盖写 exe 同目录的 `anno.log`（同时输出到 `OutputDebugString`）。关键行前缀：`[win]` 窗口与生命周期、`[gfx]` 图形初始化、`[probe]` 放映探测与页码、`[input]` 笔/穿透、`[ink]` 落笔与落盘、`[replay]` 回放、`[ui]` 工具条动作。
+每次启动覆盖写 exe 同目录的 `playback.log`（同时输出到 `OutputDebugString`）。关键行前缀：`[win]` 窗口与生命周期、`[gfx]` 图形初始化、`[probe]` 放映探测与页码、`[input]` 笔/穿透、`[ink]` 落笔与落盘、`[replay]` 回放、`[ui]` 工具条动作。

@@ -8,7 +8,7 @@
 // 不写加载项、不注入、不 hook，放映状态只经公开 COM 接口读取。
 //
 // 热键：F7 回放窗  F8 笔 / 穿透  F9 软笔 / 硬笔  F10 粗细  F11 颜色  F12 退出
-// 日志：exe 同目录 anno.log
+// 日志：exe 同目录 playback.log
 
 #define WINVER 0x0A00
 #define _WIN32_WINNT 0x0A00
@@ -57,7 +57,7 @@ using Microsoft::WRL::ComPtr;
 
 static std::wstring g_logPath;
 
-// 同时输出到调试器和 anno.log：现场没有调试器时也能事后回看
+// 同时输出到调试器和 playback.log：现场没有调试器时也能事后回看
 void LogLine(const std::wstring& s)
 {
     OutputDebugStringW(s.c_str());
@@ -943,7 +943,7 @@ static void InitReplayWindow(HINSTANCE hInst)
     rc.lpfnWndProc = ReplayWndProc;
     rc.hInstance = hInst;
     rc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    rc.lpszClassName = L"PptInkReplay";
+    rc.lpszClassName = L"PlaybackReplay";
     if (!RegisterClassExW(&rc)) {
         LogLine(L"[replay] RegisterClassEx 失败");
         return;
@@ -974,7 +974,7 @@ static std::wstring SaveDir()
     wchar_t buf[MAX_PATH] = {};
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     std::wstring d = (n > 0 && n < MAX_PATH) ? buf : L"C:\\Temp";
-    d += L"\\PptInk";
+    d += L"\\playback";
     CreateDirectoryW(d.c_str(), nullptr);
     return d;
 }
@@ -1333,7 +1333,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring p = exe;
     const size_t pos = p.find_last_of(L'\\');
-    g_logPath = (pos == std::wstring::npos ? p : p.substr(0, pos)) + L"\\anno.log";
+    g_logPath = (pos == std::wstring::npos ? p : p.substr(0, pos)) + L"\\playback.log";
 
     // 每次启动覆盖上一次的日志
     FILE* f = nullptr;
@@ -1341,7 +1341,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     LogLine(L"===== PPT 批注 MVP 启动 =====");
 
     // 单实例：两个浮层叠在一起会把同一笔重画两遍，还会抢同一份落盘文件
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\PptInkOverlay_singleton");
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\PlaybackOverlay_singleton");
     if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         LogLine(L"[win] 已有实例在运行，本次退出");
         return 0;
@@ -1358,7 +1358,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"PptInkOverlay";
+    wc.lpszClassName = L"PlaybackOverlay";
     if (!RegisterClassExW(&wc)) {
         LogLine(L"[win] RegisterClassEx 失败");
         return 1;
@@ -1371,7 +1371,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
     // NOREDIRECTIONBITMAP：不要 GDI 重定向表面，画面全部走合成交换链
     g_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-        wc.lpszClassName, L"PPT Ink", WS_POPUP,
+        wc.lpszClassName, L"playback", WS_POPUP,
         0, 0, static_cast<int>(g_w), static_cast<int>(g_h),
         nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) {

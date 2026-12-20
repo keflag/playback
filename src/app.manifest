@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="PptInk.Overlay" version="1.0.0.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="Playback.Overlay" version="1.0.0.0" processorArchitecture="*"/>
   <description>PowerPoint 放映批注浮层</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

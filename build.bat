@@ -1,5 +1,5 @@
 @echo off
-rem Build with MSVC directly (no CMake needed). Output: build\anno_phase0.exe
+rem Build with MSVC directly (no CMake needed). Output: build\playback.exe
 rem src\app.manifest asks for requireAdministrator, so the overlay runs at the same
 rem integrity level as an elevated PowerPoint and GetActiveObject (ROT) can attach.
 rem Expect a UAC prompt on every launch.
@@ -10,6 +10,6 @@ if errorlevel 1 (
     exit /b 1
 )
 if not exist build mkdir build
-cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /W3 /wd4267 /wd4244 /DUNICODE /D_UNICODE /Fo:build\ /Fe:build\anno_phase0.exe src\main.cpp src\probe.cpp src\ink.cpp src\freehand.cpp /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:src\app.manifest
+cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /W3 /wd4267 /wd4244 /DUNICODE /D_UNICODE /Fo:build\ /Fe:build\playback.exe src\main.cpp src\probe.cpp src\ink.cpp src\freehand.cpp /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:NO /MANIFESTINPUT:src\app.manifest
 if errorlevel 1 exit /b 1
-echo BUILD OK: build\anno_phase0.exe
+echo BUILD OK: build\playback.exe
