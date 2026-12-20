@@ -9,10 +9,86 @@
 
 PageInk& InkBook::Page(long long key) { return m_pages[key]; }
 
+void InkBook::AddStroke(long long key, Stroke s)
+{
+    PageInk& pg = m_pages[key];
+    pg.strokes.push_back(std::move(s));
+    // 新笔画会废掉撤销后的那条分支，和常见编辑器一致
+    pg.redoStack.clear();
+    pg.undoStack.push_back(EditAction{ false, {} });
+}
+
 void InkBook::Clear(long long key)
 {
     auto it = m_pages.find(key);
-    if (it != m_pages.end()) it->second.strokes.clear();
+    if (it == m_pages.end()) return;
+    PageInk& pg = it->second;
+    if (pg.strokes.empty()) return;
+
+    EditAction a;
+    a.clear = true;
+    a.strokes = std::move(pg.strokes);   // 被清的笔由撤销动作持有，不销毁
+    pg.undoStack.push_back(std::move(a));
+    pg.redoStack.clear();
+}
+
+bool InkBook::CanUndo(long long key) const
+{
+    auto it = m_pages.find(key);
+    return it != m_pages.end() && !it->second.undoStack.empty();
+}
+
+bool InkBook::CanRedo(long long key) const
+{
+    auto it = m_pages.find(key);
+    return it != m_pages.end() && !it->second.redoStack.empty();
+}
+
+bool InkBook::Undo(long long key)
+{
+    auto it = m_pages.find(key);
+    if (it == m_pages.end()) return false;
+    PageInk& pg = it->second;
+    if (pg.undoStack.empty()) return false;
+
+    EditAction a = std::move(pg.undoStack.back());
+    pg.undoStack.pop_back();
+
+    if (a.clear) {
+        // 清页撤销：整批还原（清页之后新写的笔一定已先被 LIFO 撤销）
+        pg.strokes = std::move(a.strokes);
+    } else {
+        if (pg.strokes.empty()) { pg.redoStack.push_back(std::move(a)); return false; }
+        a.strokes.push_back(std::move(pg.strokes.back()));
+        pg.strokes.pop_back();
+    }
+
+    pg.redoStack.push_back(std::move(a));
+    return true;
+}
+
+bool InkBook::Redo(long long key)
+{
+    auto it = m_pages.find(key);
+    if (it == m_pages.end()) return false;
+    PageInk& pg = it->second;
+    if (pg.redoStack.empty()) return false;
+
+    EditAction a = std::move(pg.redoStack.back());
+    pg.redoStack.pop_back();
+
+    if (a.clear) {
+        // 重做清页：把当前整批笔收回动作持有，再清空文档
+        a.strokes = std::move(pg.strokes);
+        pg.strokes.clear();
+    } else {
+        if (a.strokes.empty()) { pg.undoStack.push_back(std::move(a)); return false; }
+        pg.strokes.push_back(std::move(a.strokes.back()));
+        a.strokes.pop_back();
+    }
+
+    pg.undoStack.push_back(std::move(a));
+    return true;
 }
 
 bool InkBook::Empty(long long key)

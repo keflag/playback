@@ -1,13 +1,14 @@
 ﻿// main.cpp —— PowerPoint 放映批注浮层
 //
-// 职责（其余功能已明确砍掉）：
-//   书写（触摸 / 笔 / 鼠标）· 换颜色 · 调粗细 · 软笔 / 硬笔 · 清页 · 当前页笔迹回放
-// 不做：橡皮、撤销、图形识别、荧光笔、激光笔、白板、导出、录音、WPS 兼容。
+// 职责：
+//   书写（触摸 / 笔 / 鼠标）· 换颜色 · 调粗细 · 软笔 / 硬笔 · 清页 · 撤销 / 重做 · 当前页笔迹回放
+// 不做：橡皮、图形识别、荧光笔、激光笔、白板、导出、录音、WPS 兼容。
 //
 // 结构：探测 PowerPoint 放映窗口（screenClass）+ 自绘的透明置顶浮层（DirectComposition）。
 // 不写加载项、不注入、不 hook，放映状态只经公开 COM 接口读取。
 //
 // 热键：F7 回放窗  F8 笔 / 穿透  F9 软笔 / 硬笔  F10 粗细  F11 颜色  F12 退出
+//       放映中 Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 重做（退出放映即释放）
 // 日志：exe 同目录 playback.log
 
 #define WINVER 0x0A00
@@ -261,6 +262,8 @@ static const int ID_WIDTH_SLIDE = 21;   // 粗细滑块，整块都是命中区
 static const int ID_MODE = 30;
 static const int ID_CLEAR = 40;
 static const int ID_REPLAY = 41;
+static const int ID_UNDO = 42;
+static const int ID_REDO = 43;
 static const int ID_EXIT = 50;
 static const int ID_PAGE = 70;
 
@@ -280,6 +283,10 @@ static void LayoutToolbar()
     items.push_back({ ID_WIDTH_SLIDE, 150 });   // 轨道 + 数值
     items.push_back({ 60, 6 });
     items.push_back({ ID_MODE, 108 });   // 「软笔 | 硬笔」
+    items.push_back({ 60, 6 });
+    items.push_back({ ID_UNDO, 52 });
+    items.push_back({ 60, 6 });
+    items.push_back({ ID_REDO, 52 });
     items.push_back({ 60, 6 });
     items.push_back({ ID_CLEAR, 56 });
     items.push_back({ 60, 6 });
@@ -394,6 +401,8 @@ static const D2D1_COLOR_F kInkWhite{ 1, 1, 1, 0.95f };
 static const D2D1_COLOR_F kDim{ 1, 1, 1, 0.55f };
 static const D2D1_COLOR_F kHl{ 1, 1, 1, 0.16f };
 
+static long long PageKey();   // 定义在后面“书写”一节，工具条按钮的可用态要用到
+
 static void DrawToolbar()
 {
     if (g_btns.empty()) return;
@@ -470,6 +479,13 @@ static void DrawToolbar()
                        g_txt);
             }
         }
+        else if (b.id == ID_UNDO || b.id == ID_REDO) {
+            // 没有可撤销/重做的动作时变灰，但仍占据布局，避免按钮左右跳动
+            const bool en = (b.id == ID_UNDO) ? g_ink.CanUndo(PageKey())
+                                              : g_ink.CanRedo(PageKey());
+            TextIn(b.id == ID_UNDO ? L"撤销" : L"重做", r,
+                   en ? kInkWhite : kDim, g_txtSm);
+        }
         else if (b.id == ID_CLEAR) {
             TextIn(L"清页", r, kInkWhite, g_txt);
         }
@@ -542,7 +558,7 @@ static void EndStroke(UINT32 pid)
              pid, static_cast<int>(s.pts.size()), s.tEnd - s.t0, x0, y0, x1, y1);
 
         s.geoDirty = true;
-        g_ink.Page(PageKey()).strokes.push_back(std::move(s));
+        g_ink.AddStroke(PageKey(), std::move(s));
         g_dirty = true;
     }
     g_live.erase(it);
@@ -1012,6 +1028,22 @@ static void SetPenEnabled(bool on, bool force = false)
     LogF(L"[input] 笔模式=%d（0=穿透给 PPT）", static_cast<int>(on));
 }
 
+// 撤销/重做热键只在放映期间占用：RegisterHotKey 是全局的，常驻会抢走其他软件的 Ctrl+Z。
+// 进放映时注册，退出放映立即注销；注册失败（被别的程序占用）不影响按钮使用。
+static void RegisterEditHotkeys()
+{
+    RegisterHotKey(g_hwnd, 7, MOD_CONTROL | MOD_NOREPEAT, 'Z');
+    RegisterHotKey(g_hwnd, 8, MOD_CONTROL | MOD_NOREPEAT, 'Y');
+    RegisterHotKey(g_hwnd, 9, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'Z');
+}
+
+static void UnregisterEditHotkeys()
+{
+    UnregisterHotKey(g_hwnd, 7);
+    UnregisterHotKey(g_hwnd, 8);
+    UnregisterHotKey(g_hwnd, 9);
+}
+
 // 每 400ms 跟着探测结果走一遍：进放映就显形并对齐放映窗口，退出放映就收墨存盘
 static void SyncOverlayToShow()
 {
@@ -1028,6 +1060,7 @@ static void SyncOverlayToShow()
             ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
             g_visible = true;
             SetPenEnabled(true, /*force=*/true);
+            RegisterEditHotkeys();
         }
 
         RECT cur{};
@@ -1054,6 +1087,7 @@ static void SyncOverlayToShow()
         if (g_visible) {
             SaveIfDirty();
             StopReplay();
+            UnregisterEditHotkeys();
             if (g_rwnd && IsWindowVisible(g_rwnd)) {
                 KillTimer(g_rwnd, 1);
                 ShowWindow(g_rwnd, SW_HIDE);
@@ -1068,6 +1102,20 @@ static void SyncOverlayToShow()
 
 // ---------------------------------------------------------------- 工具条动作
 
+// 撤销/重做当前页：会改动已落盘内容，立即保存；若正在回放先停下，避免画面与数据错位
+static void ApplyUndoRedo(bool undo)
+{
+    const long long key = PageKey();
+    const bool changed = undo ? g_ink.Undo(key) : g_ink.Redo(key);
+    if (!changed) return;
+
+    if (g_replay.active) StopReplay();
+    g_live.clear();
+    g_dirty = true;
+    SaveIfDirty();
+    LogLine(undo ? L"[edit] 撤销一步" : L"[edit] 重做一步");
+}
+
 static void OnToolbar(int id)
 {
     LogF(L"[ui] 工具条 id=%d", id);
@@ -1078,15 +1126,17 @@ static void OnToolbar(int id)
         g_colorIdx = id - ID_COLOR0;
     } else if (id == ID_MODE) {
         g_penModeIdx = (g_penModeIdx + 1) % 2;
+    } else if (id == ID_UNDO || id == ID_REDO) {
+        ApplyUndoRedo(id == ID_UNDO);
     } else if (id == ID_CLEAR) {
-        // 只清当前页，其他页不动，清完立即落盘
+        // 只清当前页，其他页不动；清页整批进撤销栈，可一键恢复
         if (g_rwnd && IsWindowVisible(g_rwnd)) HideReplayWindow();
         g_ink.Clear(PageKey());
         g_live.clear();
         StopReplay();
         g_dirty = true;
         SaveIfDirty();
-        LogLine(L"[ink] 清页");
+        LogLine(L"[ink] 清页（可撤销）");
     } else if (id == ID_EXIT) {
         DestroyWindow(g_hwnd);
     }
@@ -1260,6 +1310,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case 4: g_penModeIdx = (g_penModeIdx + 1) % 2; Render(); return 0;                // F9
         case 5: SetPenEnabled(!g_penEnabled); Render(); return 0;                         // F8
         case 6: ToggleReplayWindow(); return 0;                                           // F7
+        case 7: ApplyUndoRedo(true);  Render(); return 0;                                 // Ctrl+Z
+        case 8: ApplyUndoRedo(false); Render(); return 0;                                 // Ctrl+Y
+        case 9: ApplyUndoRedo(false); Render(); return 0;                                 // Ctrl+Shift+Z
         }
         break;
 
@@ -1293,7 +1346,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
-        for (int i = 1; i <= 6; ++i) UnregisterHotKey(hwnd, i);
+        for (int i = 1; i <= 9; ++i) UnregisterHotKey(hwnd, i);
         SaveIfDirty();
         LogLine(L"[win] 退出");
         PostQuitMessage(0);

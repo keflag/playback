@@ -43,9 +43,20 @@ struct Stroke
     bool geoDirty = true;
 };
 
+// 一次可撤销的编辑动作（只存在于内存，不写进 .ink）：
+//   clear=false —— 抬笔新增的一笔，撤销时把文档末笔收进 strokes；
+//   clear=true  —— 清页，strokes 持有被清掉的整批笔，撤销时整批还回。
+struct EditAction
+{
+    bool clear = false;
+    std::vector<Stroke> strokes;
+};
+
 struct PageInk
 {
     std::vector<Stroke> strokes;
+    std::vector<EditAction> undoStack;   // 栈顶 = 最近一次可撤销动作
+    std::vector<EditAction> redoStack;   // 撤销后可重做的动作
 };
 
 class InkBook
@@ -53,9 +64,16 @@ class InkBook
 public:
     // key 优先取 SlideID（跨重排稳定），读不到时上层退回页码
     PageInk& Page(long long key);
-    void     Clear(long long key);
-    bool     Empty(long long key);
-    size_t   Count(long long key);
+
+    void AddStroke(long long key, Stroke s);  // 抬笔并入：清空 redo，压入新增动作
+    void Clear(long long key);                // 可撤销的清页（整批移入撤销栈）
+    bool Undo(long long key);                 // 撤销一步，文档有变化返回 true
+    bool Redo(long long key);                 // 重做一步
+    bool CanUndo(long long key) const;
+    bool CanRedo(long long key) const;
+
+    bool Empty(long long key);
+    size_t Count(long long key);
 
     bool Save(const std::wstring& path) const;
     bool Load(const std::wstring& path);
