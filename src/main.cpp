@@ -97,6 +97,11 @@ static void LogF(const wchar_t* fmt, ...)
 
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hwnd = nullptr;
+// 选择（指针）模式下主画布窗整窗穿透给 PowerPoint；工具条/两角箭头/面板改由这个独立的
+// 透明“区域输入窗”承接。它与主浮层同线程、同矩形、属主为主浮层，客户区坐标一一对应。
+static HWND g_chromeHwnd = nullptr;
+static bool g_chromeTracking = false;   // shim 是否已注册 WM_MOUSELEAVE 跟踪
+static long long g_shimRgnKey = 0;      // 上次构建窗口区域时的尺寸/面板指纹，避免每帧重建
 static HHOOK g_kbHook = nullptr;      // 书写中拦截翻页键（WH_KEYBOARD_LL）
 static HHOOK g_mouseHook = nullptr;   // 书写中拦截滚轮/侧键翻页（WH_MOUSE_LL）
 static UINT g_w = 0, g_h = 0;
@@ -1256,26 +1261,129 @@ static void SaveIfDirty()
 
 // ---------------------------------------------------------------- 放映同步
 
-// 切换笔 / 穿透：穿透靠 WS_EX_TRANSPARENT，笔模式还要注册指针目标，
-// 否则触摸会先被 PowerPoint 的窗口吃掉
+// ---------------------------------------------- 选择模式的独立控件输入窗（shim）
+//
+// 本机跨进程对照实验结论（2026-12，真实 DComp 浮层 + 独立进程目标窗 + SendInput）：
+//   * WM_NCHITTEST 对画布返回 HTTRANSPARENT：跨进程时点击不会交给 PowerPoint，而是被丢弃；
+//   * 仅给主窗加 WS_EX_TRANSPARENT：对这种 NOREDIRECTIONBITMAP 顶层窗不产生跨进程穿透；
+//   * 加 WS_EX_LAYERED|WS_EX_TRANSPARENT：整窗可靠跨进程穿透，且 DComp 墨迹/工具条照常显示。
+// 整窗穿透会连工具条一起穿透，因此选择模式把控件拆到 g_chromeHwnd：一个 alpha=1（非 0 才可
+// 命中；alpha=0 的分层窗会整窗放行鼠标）的分层区域窗，用 SetWindowRgn 把可点范围裁成
+// 主条 / 两角胶囊 / 弹出面板的“表面”。区域外该窗不参与命中，点击穿过已穿透的主窗落到 PPT。
+
+static void ApplyMainClickThrough(bool through)
+{
+    if (!g_hwnd) return;
+    const LONG_PTR kBits = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    const LONG_PTR ex = GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE);
+    const LONG_PTR want = through ? (ex | kBits) : (ex & ~kBits);
+    if (want == ex) return;
+    SetWindowLongPtrW(g_hwnd, GWL_EXSTYLE, want);
+    // 运行时增删 LAYERED/TRANSPARENT 位必须补 FRAMECHANGED，命中测试与样式才会立即刷新
+    SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// 把控件“表面”矩形（含按钮间隙）并成 shim 的窗口区域。条上间隙也必须纳入：否则用户瞄准
+// 工具条却点在按钮间隙，点击会穿过浮层落到 PPT，触发 PowerPoint 单击翻页。
+static void BuildChromeShimRegion()
+{
+    if (!g_chromeHwnd) return;
+
+    HRGN total = CreateRectRgn(0, 0, 0, 0);
+    int count = 0;
+    auto addRect = [&](const D2D1_RECT_F& rf) {
+        if (rf.right <= rf.left || rf.bottom <= rf.top) return;
+        RECT rc{
+            static_cast<LONG>(floorf(rf.left)),  static_cast<LONG>(floorf(rf.top)),
+            static_cast<LONG>(ceilf(rf.right)), static_cast<LONG>(ceilf(rf.bottom))
+        };
+        HRGN part = CreateRectRgnIndirect(&rc);
+        if (part) {
+            CombineRgn(total, total, part, RGN_OR);
+            DeleteObject(part);
+            ++count;
+        }
+    };
+
+    addRect(g_barBg);
+    addRect(g_navBg[0]);
+    addRect(g_navBg[1]);
+    addRect(g_penPanelRc);
+    addRect(g_erasePanelRc);
+
+    if (count == 0) {
+        DeleteObject(total);
+        SetWindowRgn(g_chromeHwnd, nullptr, TRUE);
+        return;
+    }
+    // SetWindowRgn 成功后该区域归系统所有，不能再 DeleteObject(total)
+    SetWindowRgn(g_chromeHwnd, total, TRUE);
+}
+
+// 按当前模式显隐 / 对齐 shim，并在尺寸或面板变化时重建区域。放映探测每 250ms 调一次，
+// SetPenEnabled 与 shim 点击后也立即调用，保证显隐、层级与几何跟手。
+static void SyncChromeShim()
+{
+    if (!g_chromeHwnd) return;
+
+    const bool active = g_visible && g_probe.State().inShow && !g_penEnabled;
+    if (!active) {
+        if (IsWindowVisible(g_chromeHwnd)) ShowWindow(g_chromeHwnd, SW_HIDE);
+        g_shimRgnKey = 0;
+        return;
+    }
+
+    RECT mr{};
+    GetWindowRect(g_hwnd, &mr);
+    const int mw = mr.right - mr.left;
+    const int mh = mr.bottom - mr.top;
+
+    RECT sr{};
+    GetWindowRect(g_chromeHwnd, &sr);
+    if (sr.left != mr.left || sr.top != mr.top ||
+        (sr.right - sr.left) != mw || (sr.bottom - sr.top) != mh) {
+        SetWindowPos(g_chromeHwnd, HWND_TOPMOST, mr.left, mr.top, mw, mh, SWP_NOACTIVATE);
+    } else {
+        // 主窗每拍会重新提顶；shim 虽为其属主窗（默认在主窗之上），仍显式压一次确保最上层
+        SetWindowPos(g_chromeHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    LayoutChrome();
+    const long long key =
+        (static_cast<long long>(mw) << 32) ^ static_cast<unsigned>(mh) ^
+        (static_cast<long long>(g_panel) << 8) ^ 0x5A5ALL;
+    if (key != g_shimRgnKey) {
+        BuildChromeShimRegion();
+        g_shimRgnKey = key;
+    }
+
+    if (!IsWindowVisible(g_chromeHwnd))
+        ShowWindow(g_chromeHwnd, SW_SHOWNOACTIVATE);
+}
+
+// 切换笔 / 选择（穿透）模式。笔模式主窗整窗接收输入；选择模式主窗整窗跨进程穿透，
+// 控件输入改由 g_chromeHwnd 承接。
 static void SetPenEnabled(bool on, bool force = false)
 {
     if (!force && g_penEnabled == on) return;
     g_penEnabled = on;
 
-    // 穿透不整窗切 WS_EX_TRANSPARENT：那样会把底部工具条也一起穿透（切不回来），
-    // 且运行中改 ExStyle 常要补 SWP_FRAMECHANGED 才刷新命中。现在统一由
-    // WM_NCHITTEST 按区域判定——选择模式下只有控件返回 HTCLIENT，画布返回
-    // HTTRANSPARENT，点击/触摸直接落到下面的 PowerPoint。
     if (on) {
+        ApplyMainClickThrough(false);
+        // 这两个注册在 uiAccess=false 时会被系统拒绝（无害）；触摸/笔正常走窗口命中。
         RegisterPointerInputTarget(g_hwnd, PT_TOUCH);
         RegisterPointerInputTarget(g_hwnd, PT_PEN);
     } else {
         UnregisterPointerInputTarget(g_hwnd, PT_TOUCH);
         UnregisterPointerInputTarget(g_hwnd, PT_PEN);
-        g_live.clear();   // 穿透时手上的笔作废，免得抬笔后补进一条断线
+        g_live.clear();   // 切到选择时手上未抬的笔作废，免得抬笔后补进一条断线
+        g_panel = 0;      // 选择模式不展开笔/橡皮面板，控件只剩主条与两角箭头
+        ApplyMainClickThrough(true);
     }
-    LogF(L"[input] 笔模式=%d（0=穿透给 PPT）", static_cast<int>(on));
+    SyncChromeShim();
+    LogF(L"[input] 笔模式=%d（0=穿透给 PPT，控件由独立输入窗承接）", static_cast<int>(on));
 }
 
 // 撤销/重做热键只在放映期间占用：RegisterHotKey 是全局的，常驻会抢走其他软件的 Ctrl+Z。
@@ -1354,6 +1462,9 @@ static void SyncOverlayToShow()
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
 
+        // 选择模式下让控件输入窗跟随主浮层的矩形与层级；笔模式下它会自行隐藏
+        SyncChromeShim();
+
         // 页码/SlideID 变化（键盘方向键、翻页笔、在 PPT 上点翻页）同样必须立即重绘：
         // 本窗是按需渲染，不主动置脏就会一直显示旧页笔迹与旧页码，直到下一次指针输入。
         const long long keyNow = PageKey();
@@ -1378,6 +1489,7 @@ static void SyncOverlayToShow()
             g_slidePickOpen = false;
             ShowWindow(g_hwnd, SW_HIDE);
             g_visible = false;
+            SyncChromeShim();           // 一并隐藏选择模式的控件输入窗
             s_viewKey = 0;
             LogLine(L"[win] 退出放映，浮层隐藏（保留本次撤销历史）");
         }
@@ -1870,6 +1982,96 @@ static void UninstallNavHooks()
     if (g_mouseHook) { UnhookWindowsHookEx(g_mouseHook); g_mouseHook = nullptr; }
 }
 
+// ------------------------------------------------- 选择模式的控件输入窗过程
+//
+// shim 与主浮层同原点、同尺寸，客户区坐标和主浮层一致，直接复用 LayoutChrome/HitChrome/
+// OnToolbar。这里只承接“点控件”，不做书写与滑块拖拽：选择模式下主窗已整窗穿透，画布点击
+// 会落到 PowerPoint，不会进入被窗口区域裁过的 shim。
+static LRESULT CALLBACK ChromeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+
+    case WM_MOUSEACTIVATE:
+        // 本窗 NOACTIVATE：显式不激活、也不吞掉这次按下，避免首击被系统激活逻辑吃掉
+        return MA_NOACTIVATE;
+
+    case WM_POINTERDOWN: {
+        if (!g_probe.State().inShow) return 0;
+        // 与主窗 WM_POINTERDOWN 一致：指针消息给的是屏幕坐标，要减掉浮层原点
+        const POINT sp{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        const int cx = sp.x - g_winX, cy = sp.y - g_winY;
+        LayoutChrome();
+        const int id = HitChrome(cx, cy);
+        if (id) {
+            OnToolbar(id);
+            Render();
+            SyncChromeShim();   // 点“选择/软笔/橡皮”会切回笔模式，需立刻隐藏 shim
+        }
+        return 0;
+    }
+    case WM_POINTERUPDATE:
+    case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED:
+        return 0;   // 选择模式不在 shim 书写；直接吞掉，避免落到 DefWindowProc
+
+    case WM_LBUTTONDOWN: {
+        // 触摸/笔会被兼容层提升出带 0xFF515700 签名的鼠标消息，已在 WM_POINTERDOWN 处理
+        if ((GetMessageExtraInfo() & 0xFFFFFF00ULL) == 0xFF515700ULL) return 0;
+        if (!g_probe.State().inShow) return 0;
+        const POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };   // 鼠标消息是客户区坐标
+        LayoutChrome();
+        const int id = HitChrome(pt.x, pt.y);
+        if (id) {
+            OnToolbar(id);
+            Render();
+            SyncChromeShim();
+        }
+        // 区域内但没命中具体按钮（主条两端 padding、面板空白）：吞掉，绝不起笔也不穿透到 PPT
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+        if ((GetMessageExtraInfo() & 0xFFFFFF00ULL) == 0xFF515700ULL) return 0;
+        return 0;
+
+    case WM_MOUSEMOVE: {
+        if ((GetMessageExtraInfo() & 0xFFFFFF00ULL) == 0xFF515700ULL) break;
+        g_hx = static_cast<float>(GET_X_LPARAM(lParam));
+        g_hy = static_cast<float>(GET_Y_LPARAM(lParam));
+        g_hover = true;
+        if (!g_chromeTracking) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            g_chromeTracking = true;
+        }
+        Render();   // 主窗按 g_hx/g_hy 画按钮悬停高亮（Render 内部有 10ms 节流）
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        g_hover = false;
+        g_chromeTracking = false;
+        Render();
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
+        }
+        break;
+
+    case WM_DESTROY:
+        g_chromeHwnd = nullptr;
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 // ---------------------------------------------------------------- 窗口
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -2036,22 +2238,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         break;
 
-    case WM_NCHITTEST: {
-        // 选择（穿透）模式的核心：控件区域可点，其余画布把命中让给 PowerPoint。
-        // 笔模式整窗都是 HTCLIENT（画布要起笔）。
+    case WM_NCHITTEST:
+        // 选择模式的跨进程穿透由主窗的 WS_EX_LAYERED|WS_EX_TRANSPARENT 整窗承担，控件在
+        // 独立的 g_chromeHwnd 区域窗里承接。这里不再按区域返回 HTTRANSPARENT——实测那套
+        // 无法把点击交给另一个进程的 PowerPoint，只会把点击丢掉。笔模式整窗 HTCLIENT 起笔。
         if (!g_probe.State().inShow) return HTTRANSPARENT;
-
-        POINT sp{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };   // 屏幕坐标
-        POINT cp = sp;
-        ScreenToClient(hwnd, &cp);
-
-        if (!g_penEnabled) {
-            LayoutChrome();   // WM_NCHITTEST 可能先于本帧 Render，先保证矩形最新
-            if (HitChrome(cp.x, cp.y) != 0) return HTCLIENT;
-            return HTTRANSPARENT;
-        }
         return HTCLIENT;
-    }
 
     case WM_SETCURSOR:
         // 浮层客户区始终显示普通指针箭头；橡皮的尺寸由额外圆环表达。
@@ -2128,6 +2320,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_DESTROY:
+        if (g_chromeHwnd) DestroyWindow(g_chromeHwnd);
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
         for (int i = 1; i <= 9; ++i) UnregisterHotKey(hwnd, i);
@@ -2198,6 +2391,32 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         LogLine(L"[win] CreateWindowEx 失败");
         return 1;
     }
+
+    // 选择模式专用的控件输入窗：几乎全透明的分层区域窗，属主设为主浮层以保证始终在其之上。
+    // 初始隐藏，进入选择模式时由 SyncChromeShim 按工具条/箭头表面设置区域并显示。
+    WNDCLASSEXW cc{};
+    cc.cbSize = sizeof(cc);
+    cc.style = CS_HREDRAW | CS_VREDRAW;
+    cc.lpfnWndProc = ChromeWndProc;
+    cc.hInstance = hInst;
+    cc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    cc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    cc.lpszClassName = L"PlaybackChromeInput";
+    if (!RegisterClassExW(&cc)) {
+        LogLine(L"[win] 控件输入窗类注册失败");
+        return 1;
+    }
+    g_chromeHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+        cc.lpszClassName, L"playback-chrome", WS_POPUP,
+        0, 0, static_cast<int>(g_w), static_cast<int>(g_h),
+        g_hwnd, nullptr, hInst, nullptr);
+    if (!g_chromeHwnd) {
+        LogLine(L"[win] 控件输入窗创建失败");
+        return 1;
+    }
+    // alpha 必须非 0：分层窗 alpha=0 的区域会被判定为透明而放行鼠标；1/255 肉眼几乎不可见
+    SetLayeredWindowAttributes(g_chromeHwnd, 0, 1, LWA_ALPHA);
 
     if (FAILED(InitGraphics())) {
         LogLine(L"[gfx] 图形初始化失败，退出");
