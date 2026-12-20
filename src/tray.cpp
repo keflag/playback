@@ -166,6 +166,41 @@ LRESULT CALLBACK TrayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 } // namespace
 
+// ================= 供主浮层复用的公开菜单 =================
+
+void ShowContextMenuAtCursor()
+{
+    // 复用托盘宿主窗作为菜单 owner（隐藏窗承载 TrackPopupMenu 最稳）
+    if (g_hWnd && IsWindow(g_hWnd))
+        ShowContextMenu(g_hWnd);
+}
+
+int PickFromMenu(const std::vector<std::wstring>& items)
+{
+    if (items.empty() || !g_hWnd || !IsWindow(g_hWnd)) return 0;
+
+    constexpr UINT kBase = 3100;
+    HMENU menu = CreatePopupMenu();
+    for (size_t i = 0; i < items.size(); ++i) {
+        AppendMenuW(menu, MF_STRING, kBase + static_cast<UINT>(i), items[i].c_str());
+    }
+
+    POINT pt{};
+    GetCursorPos(&pt);
+
+    SetForegroundWindow(g_hWnd);
+    const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        pt.x, pt.y, g_hWnd, nullptr));
+    DestroyMenu(menu);
+    PostMessageW(g_hWnd, WM_NULL, 0, 0);
+
+    if (cmd >= kBase && cmd < kBase + items.size())
+        return static_cast<int>(cmd - kBase) + 1;   // 转成 1 基序号
+    return 0;
+}
+
 bool Init(HINSTANCE hInst, HWND hMain)
 {
     g_hInst = hInst;

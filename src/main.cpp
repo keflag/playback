@@ -26,6 +26,7 @@
 #include <dcomp.h>
 #include <dwrite.h>
 #include <dxgi1_3.h>
+#include <wincodec.h>
 
 #include <wrl/client.h>
 
@@ -58,6 +59,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -114,6 +116,7 @@ static ComPtr<ID2D1SolidColorBrush> g_brush;
 static ComPtr<IDWriteFactory>       g_dw;
 static ComPtr<IDWriteTextFormat>    g_txt;     // 工具条文字（居中）
 static ComPtr<IDWriteTextFormat>    g_txtSm;   // 页码、线宽等小字
+static ComPtr<IWICImagingFactory>   g_wic;     // 加载 icons\*.png
 
 static InkBook                                  g_ink;    // 已抬笔的笔迹，按页存
 static std::unordered_map<UINT32, Stroke>       g_live;   // 正在写的笔，一个指针一条，抬笔后并入页面
@@ -248,6 +251,11 @@ static HRESULT InitGraphics()
         }
     }
 
+    // WIC：运行时解码 icons 目录里的 PNG 工具图标；失败不致命，按钮仍有文字
+    const HRESULT hrWic = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                           CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g_wic));
+    if (FAILED(hrWic)) LogF(L"[gfx] WIC 工厂创建失败 0x%08X", static_cast<unsigned>(hrWic));
+
     LogLine(L"[gfx] DirectComposition + D2D 初始化完成");
     return S_OK;
 }
@@ -255,86 +263,160 @@ static HRESULT InitGraphics()
 // ---------------------------------------------------------------- 工具条
 
 struct TBtn { int id; D2D1_RECT_F r; };
-static std::vector<TBtn> g_btns;
-static D2D1_RECT_F      g_tbBg{};
-static float            g_tbBarX0 = 0, g_tbBarW = 0;
-static D2D1_RECT_F      g_sliderTrack{};   // 滑块轨道，左右端用于数值映射
-static D2D1_RECT_F      g_modeRect{};      // 「软笔|硬笔」分段控件整块
+
+// 统一命中表：中间主控制条 + 左下/右下翻页 + 顶部页码芯片 + 弹出面板，每帧 LayoutChrome 重建
+static std::vector<TBtn> g_chrome;
+
+static D2D1_RECT_F g_barBg{};
+static D2D1_RECT_F g_prevRc{}, g_nextRc{}, g_chipRc{};
+static D2D1_RECT_F g_penPanelRc{}, g_erasePanelRc{};
+static D2D1_RECT_F g_penTypeRc[2]{};   // 0=软笔 1=硬笔
+static D2D1_RECT_F g_colorRc[6]{};
+static D2D1_RECT_F g_erModeRc{}, g_erClearRc{}, g_erSizeRc[3]{};
+static D2D1_RECT_F g_sliderTrack{};    // 软笔粗细视觉轨道，左右端用于数值映射
+
+// 弹出面板：0 关闭，1 软笔面板，2 橡皮面板
+static int g_panel = 0;
+
+// 橡皮细/中/粗三档直径（物理 px），默认中档
+static const float kEraseWidth[3] = { 14.f, 30.f, 52.f };
+static const wchar_t* const kEraseName[3] = { L"细", L"中", L"粗" };
+static int g_eraseSizeIdx = 1;
+
+// 指针悬停位置（橡皮圆形尺寸环跟随用，客户区坐标）
+static bool  g_hover = false;
+static float g_hx = 0.f, g_hy = 0.f;
 
 static const int ID_PEN = 1;
-static const int ID_COLOR0 = 10;   // 10..15 六个色点
-static const int ID_WIDTH_SLIDE = 21;   // 粗细滑块，整块都是命中区
-static const int ID_MODE = 30;
+static const int ID_COLOR0 = 10;        // 10..15 六个色点
+static const int ID_WIDTH_SLIDE = 21;   // 粗细滑块（整块高命中区）
 static const int ID_CLEAR = 40;
 static const int ID_UNDO = 42;
 static const int ID_REDO = 43;
 static const int ID_ERASER = 44;
-static const int ID_EXIT = 50;
-static const int ID_PAGE = 70;
+static const int ID_EXIT = 50;          // 退出 PowerPoint 全屏放映（不是退出进程）
+static const int ID_PAGE = 70;          // 顶部“第 x/N 页 · 索引”芯片
+static const int ID_SELECT = 51;        // 选择/指针：穿透给 PPT，不书写
+static const int ID_MENU = 52;          // 菜单（与托盘右键同一组动作）
+static const int ID_PREV = 53;          // 左下角上一页
+static const int ID_NEXT = 54;          // 右下角下一页
+static const int ID_PEN_HARD = 110;
+static const int ID_PEN_SOFT = 111;
+static const int ID_ERASE_MODE = 120;
+static const int ID_ERASE_SIZE0 = 130;  // 130..132 = 细/中/粗
+static const int ID_PANEL_BG = 150;     // 面板空白区：吞掉点击，避免误起笔
 
-static void LayoutToolbar()
+// 中间主控制条从左到右的按钮（漫游/手掌按用户要求不做）
+static const int kBarIds[] = {
+    ID_MENU, ID_SELECT, ID_PEN, ID_ERASER, ID_UNDO, ID_REDO, ID_EXIT
+};
+
+static D2D1_RECT_F BtnRect(int id)
 {
-    g_btns.clear();
-    if (!g_probe.State().inShow) return;
-
-    struct Item { int id; float w; };
-    std::vector<Item> items;
-    items.push_back({ ID_PAGE, 58 });
-    items.push_back({ 60, 6 });              // 60 = 分隔留白，不参与命中
-    items.push_back({ ID_PEN, 44 });
-    items.push_back({ 60, 6 });
-    for (int i = 0; i < 6; ++i)   items.push_back({ ID_COLOR0 + i, 36 });
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_WIDTH_SLIDE, 150 });   // 轨道 + 数值
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_MODE, 108 });   // 「软笔 | 硬笔」
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_UNDO, 52 });
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_REDO, 52 });
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_ERASER, 56 });
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_CLEAR, 56 });
-    items.push_back({ 60, 6 });
-    items.push_back({ ID_EXIT, 38 });
-
-    // 贴屏幕底边：教师站在屏幕前操作，工具条放到上面够不着
-    const float h = 48.f;
-    const float y = static_cast<float>(g_h) - h - 8.f;
-    float total = 16.f;
-    for (auto& it : items) total += it.w;
-
-    float x = std::max(8.f, (static_cast<float>(g_w) - total) * 0.5f);
-    g_tbBg = D2D1::RectF(x, y, x + total, y + h);
-    g_tbBarX0 = x;
-    g_tbBarW = total;
-
-    x += 8.f;
-    for (auto& it : items) {
-        if (it.id != 60) g_btns.push_back({ it.id, D2D1::RectF(x, y, x + it.w, y + h) });
-        x += it.w;
-    }
-
-    g_sliderTrack = D2D1::RectF(0, 0, 0, 0);
-    g_modeRect = D2D1::RectF(0, 0, 0, 0);
-    for (const auto& b : g_btns) {
-        if (b.id == ID_WIDTH_SLIDE) {
-            const float cy = (b.r.top + b.r.bottom) * 0.5f;
-            // 内边距要和 DrawToolbar 里画的轨道一致：左 10，右边留 42 给数值
-            g_sliderTrack = D2D1::RectF(b.r.left + 10.f, cy - 2.f, b.r.right - 42.f, cy + 2.f);
-        } else if (b.id == ID_MODE) {
-            g_modeRect = b.r;
-        }
-    }
+    for (const auto& b : g_chrome)
+        if (b.id == id) return b.r;
+    return D2D1::RectF(0, 0, 0, 0);
 }
 
-// 分段控件：落在左半 = 软笔，右半 = 硬笔（触摸和鼠标同一套判断）
-static void SetModeFromX(float x)
+// 每帧（以及每次命中前）重建所有控件矩形。全部用物理像素，D2D 固定 96DPI。
+static void LayoutChrome()
 {
-    if (g_modeRect.right <= g_modeRect.left) return;
-    const float mid = (g_modeRect.left + g_modeRect.right) * 0.5f;
-    g_penModeIdx = (x < mid) ? 0 : 1;
+    g_chrome.clear();
+    g_sliderTrack = D2D1::RectF(0, 0, 0, 0);
+    g_barBg = g_prevRc = g_nextRc = g_chipRc = D2D1::RectF(0, 0, 0, 0);
+    g_penPanelRc = g_erasePanelRc = D2D1::RectF(0, 0, 0, 0);
+    g_erModeRc = g_erClearRc = D2D1::RectF(0, 0, 0, 0);
+    for (auto& r : g_penTypeRc) r = D2D1::RectF(0, 0, 0, 0);
+    for (auto& r : g_colorRc)   r = D2D1::RectF(0, 0, 0, 0);
+    for (auto& r : g_erSizeRc)  r = D2D1::RectF(0, 0, 0, 0);
+
+    if (!g_probe.State().inShow) return;
+
+    const float W = static_cast<float>(g_w);
+    const float H = static_cast<float>(g_h);
+
+    // ---- 中间主控制条：图标 + 文字竖排，贴屏幕底边居中 ----
+    const float BAR_H = 66.f, BTN_W = 64.f, PAD_X = 10.f;
+    const int n = static_cast<int>(_countof(kBarIds));
+    const float barW = PAD_X * 2.f + BTN_W * n;
+    const float barX = (W - barW) * 0.5f;
+    const float barY = H - BAR_H - 12.f;
+    g_barBg = D2D1::RectF(barX, barY, barX + barW, barY + BAR_H);
+    for (int i = 0; i < n; ++i) {
+        const float x = barX + PAD_X + i * BTN_W;
+        g_chrome.push_back({ kBarIds[i], D2D1::RectF(x, barY, x + BTN_W, barY + BAR_H) });
+    }
+
+    // ---- 左下角“上一页” / 右下角“下一页”大胶囊 ----
+    const float PW = 150.f, PH = 46.f;
+    const float py = barY + (BAR_H - PH) * 0.5f;
+    g_prevRc = D2D1::RectF(24.f, py, 24.f + PW, py + PH);
+    g_nextRc = D2D1::RectF(W - 24.f - PW, py, W - 24.f, py + PH);
+    g_chrome.push_back({ ID_PREV, g_prevRc });
+    g_chrome.push_back({ ID_NEXT, g_nextRc });
+
+    // ---- 顶部居中“第 x / N 页 · 索引”芯片 ----
+    const float CW = 204.f, CH = 34.f;
+    g_chipRc = D2D1::RectF((W - CW) * 0.5f, 16.f, (W + CW) * 0.5f, 16.f + CH);
+    g_chrome.push_back({ ID_PAGE, g_chipRc });
+
+    // ---- 软笔弹出面板（锚到“软笔”按钮上方，整体夹在屏幕内）----
+    if (g_panel == 1) {
+        const float PW2 = 624.f, PH2 = 178.f;
+        const float anchorCx = (BtnRect(ID_PEN).left + BtnRect(ID_PEN).right) * 0.5f;
+        const float x = std::clamp(anchorCx - PW2 * 0.5f, 12.f, std::max(12.f, W - PW2 - 12.f));
+        const float bottom = barY - 10.f;
+        const float top = bottom - PH2;
+        g_penPanelRc = D2D1::RectF(x, top, x + PW2, bottom);
+        g_chrome.push_back({ ID_PANEL_BG, g_penPanelRc });   // 先压背景，子项后压以便反序命中
+
+        // 左列：软笔 / 硬笔 两张卡片（g_penModeIdx：0 软笔，1 硬笔）
+        g_penTypeRc[0] = D2D1::RectF(x + 16.f, top + 20.f, x + 112.f, top + 82.f);
+        g_penTypeRc[1] = D2D1::RectF(x + 16.f, top + 92.f, x + 112.f, top + 154.f);
+        g_chrome.push_back({ ID_PEN_SOFT, g_penTypeRc[0] });
+        g_chrome.push_back({ ID_PEN_HARD, g_penTypeRc[1] });
+
+        // 右侧：六个色块
+        const float cyColor = top + 48.f;
+        for (int i = 0; i < 6; ++i) {
+            const float cx = x + 170.f + i * 66.f;
+            g_colorRc[i] = D2D1::RectF(cx - 22.f, cyColor - 22.f, cx + 22.f, cyColor + 22.f);
+            g_chrome.push_back({ ID_COLOR0 + i, g_colorRc[i] });
+        }
+
+        // 底部：粗细滑杆（视觉轨道 g_sliderTrack；命中区加高到 ±18）
+        const float cySlide = top + 124.f;
+        g_sliderTrack = D2D1::RectF(x + 214.f, cySlide - 3.f, x + PW2 - 44.f, cySlide + 3.f);
+        g_chrome.push_back({ ID_WIDTH_SLIDE,
+            D2D1::RectF(g_sliderTrack.left, cySlide - 18.f, g_sliderTrack.right, cySlide + 18.f) });
+    }
+
+    // ---- 橡皮弹出面板：橡皮 / 清除笔迹 + 细中粗三档 ----
+    if (g_panel == 2) {
+        const float EW = 408.f, EH = 206.f;
+        const float anchorCx = (BtnRect(ID_ERASER).left + BtnRect(ID_ERASER).right) * 0.5f;
+        const float x = std::clamp(anchorCx - EW * 0.5f, 12.f, std::max(12.f, W - EW - 12.f));
+        const float bottom = barY - 10.f;
+        const float top = bottom - EH;
+        g_erasePanelRc = D2D1::RectF(x, top, x + EW, bottom);
+        g_chrome.push_back({ ID_PANEL_BG, g_erasePanelRc });
+
+        const float tileW = (EW - 16.f * 3.f) / 2.f;   // 180
+        g_erModeRc  = D2D1::RectF(x + 16.f, top + 16.f, x + 16.f + tileW, top + 92.f);
+        g_erClearRc = D2D1::RectF(x + 32.f + tileW, top + 16.f,
+                                  x + 32.f + tileW * 2.f, top + 92.f);
+        g_chrome.push_back({ ID_ERASE_MODE, g_erModeRc });
+        g_chrome.push_back({ ID_CLEAR, g_erClearRc });
+
+        const float cellW = 112.f;
+        const float rowW = cellW * 3.f;
+        const float sx = x + (EW - rowW) * 0.5f;
+        for (int i = 0; i < 3; ++i) {
+            g_erSizeRc[i] = D2D1::RectF(sx + i * cellW, top + 104.f,
+                                        sx + (i + 1) * cellW, top + 194.f);
+            g_chrome.push_back({ ID_ERASE_SIZE0 + i, g_erSizeRc[i] });
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 粗细滑块拖拽
@@ -378,13 +460,15 @@ static void SliderEnd(UINT32 pid)
     }
 }
 
-static int HitToolbar(int cx, int cy)
+// 反序扫描：弹出面板的子控件在背景之后压入，命中时子项优先；各区域互不重叠
+static int HitChrome(int cx, int cy)
 {
     const float fx = static_cast<float>(cx), fy = static_cast<float>(cy);
-    // 底边多给 6px 容差，触摸点偏下一点也能按到
-    if (fy < g_tbBg.top || fy > g_tbBg.bottom + 6 || fx < g_tbBg.left || fx > g_tbBg.right) return 0;
-    for (const auto& b : g_btns)
-        if (fx >= b.r.left && fx <= b.r.right && fy >= b.r.top && fy <= b.r.bottom) return b.id;
+    for (auto it = g_chrome.rbegin(); it != g_chrome.rend(); ++it) {
+        const D2D1_RECT_F& r = it->r;
+        if (fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom)
+            return it->id;
+    }
     return 0;
 }
 
@@ -410,99 +494,350 @@ static const D2D1_COLOR_F kHl{ 1, 1, 1, 0.16f };
 
 static long long PageKey();   // 定义在后面“书写”一节，工具条按钮的可用态要用到
 
-static void DrawToolbar()
+static const D2D1_COLOR_F kAccent{ 0.10f, 0.78f, 0.38f, 1.f };   // 与图标 _DOWN 选中绿一致
+static const D2D1_COLOR_F kBarBg{ 0.075f, 0.078f, 0.09f, 0.92f };
+
+// ================= 图标资源（icons\*.png；普通态灰，_DOWN 为绿色选中态）=================
+
+enum IcoId {
+    ICO_SELECT = 0, ICO_SELECT_ON,
+    ICO_BRUSH, ICO_BRUSH_ON,
+    ICO_PENCIL, ICO_PENCIL_ON,
+    ICO_UNDO, ICO_UNDO_ON,
+    ICO_REDO, ICO_REDO_ON,
+    ICO_FLASH, ICO_FLASH_ON,
+    ICO__N
+};
+
+static const wchar_t* const kIcoFile[ICO__N] = {
+    L"ID_ITEM_STROKE_SELECT.png",      L"ID_ITEM_STROKE_SELECT_DOWN.png",
+    L"ID_ITEM_STROKE_BRUSH.png",       L"ID_ITEM_STROKE_BRUSH_DOWN.png",
+    L"ID_ITEM_STROKE_SMOOTH.png",      L"ID_ITEM_STROKE_SMOOTH_DOWN.png",
+    L"ID_HH_EDIT_UNDO.png",            L"ID_HH_EDIT_UNDO_DOWN.png",
+    L"ID_HH_EDIT_REDO1.png",           L"ID_HH_EDIT_REDO1_DOWN.png",
+    L"IDR_MEDIA_FLASH_NOR.png",        L"IDR_MEDIA_FLASH_NOR_HOVER.png"
+};
+
+static ComPtr<ID2D1Bitmap> g_icoBmp[ICO__N];
+static bool g_icoTried[ICO__N] = {};
+
+static std::wstring IconPath(const wchar_t* file)
 {
-    if (g_btns.empty()) return;
+    const std::wstring dir = store::ExeDir();
+    std::wstring a = dir + L"\\icons\\" + file;
+    if (GetFileAttributesW(a.c_str()) != INVALID_FILE_ATTRIBUTES) return a;
+    // 开发布局：exe 在 build 子目录，图标在上级项目根的 icons 目录
+    std::wstring b = dir + L"\\..\\icons\\" + file;
+    if (GetFileAttributesW(b.c_str()) != INVALID_FILE_ATTRIBUTES) return b;
+    return a;
+}
 
-    FillRound(g_tbBg, D2D1::ColorF(0.08f, 0.08f, 0.10f, 0.86f), 10.f);
+static ID2D1Bitmap* GetIcon(int id)
+{
+    if (id < 0 || id >= ICO__N || !g_wic || !g_dc) return nullptr;
+    if (g_icoTried[id]) return g_icoBmp[id].Get();
+    g_icoTried[id] = true;
 
-    const auto& st = g_probe.State();
-    wchar_t pageBuf[32];
-    swprintf_s(pageBuf, L"P%d", st.page);
-
-    for (const auto& b : g_btns) {
-        const auto r = b.r;
-
-        if (b.id == ID_PAGE) {
-            TextIn(pageBuf, r, kDim, g_txtSm);
-        }
-        else if (b.id == ID_PEN) {
-            // 笔模式高亮；关掉时写"手"，表示输入会穿给 PowerPoint
-            if (g_penEnabled) FillRound(r, kHl, 8.f);
-            TextIn(g_penEnabled ? L"笔" : L"手", r, g_penEnabled ? kInkWhite : kDim, g_txt);
-        }
-        else if (b.id >= ID_COLOR0 && b.id < ID_COLOR0 + 6) {
-            const int i = b.id - ID_COLOR0;
-            const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
-            g_brush->SetColor(kColors[i]);
-            g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 11.f, 11.f), g_brush.Get());
-            if (i == g_colorIdx) {
-                g_brush->SetColor(kInkWhite);
-                g_dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 14.f, 14.f), g_brush.Get(), 1.6f);
-            }
-        }
-        else if (b.id == ID_WIDTH_SLIDE) {
-            const float cy = (r.top + r.bottom) * 0.5f;
-            const float x0 = r.left + 10.f, x1 = r.right - 42.f;
-            const float tx = SliderXFromWidth(g_widthPx);
-
-            // 轨道底槽
-            FillRound(D2D1::RectF(x0, cy - 2.5f, x1, cy + 2.5f),
-                      D2D1::ColorF(1, 1, 1, 0.22f), 2.5f);
-            // 已选段用当前墨色，所见即所得
-            if (tx > x0 + 1.f) {
-                g_brush->SetColor(kColors[g_colorIdx]);
-                g_dc->FillRoundedRectangle(
-                    D2D1::RoundedRect(D2D1::RectF(x0, cy - 2.5f, tx, cy + 2.5f), 2.5f, 2.5f),
-                    g_brush.Get());
-            }
-            // 拖块：墨色实心 + 白边，半径 9 保证手指也抓得住
-            g_brush->SetColor(kColors[g_colorIdx]);
-            g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, cy), 9.f, 9.f), g_brush.Get());
-            g_brush->SetColor(kInkWhite);
-            g_dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(tx, cy), 9.f, 9.f), g_brush.Get(), 1.6f);
-
-            // 当前值（取整 px）
-            wchar_t wb[16];
-            swprintf_s(wb, L"%d", static_cast<int>(g_widthPx + 0.5f));
-            TextIn(wb, D2D1::RectF(r.right - 40.f, r.top, r.right - 2.f, r.bottom),
-                   kInkWhite, g_txtSm);
-        }
-        else if (b.id == ID_MODE) {
-            // 分段控件：左「软笔」右「硬笔」，白胶囊标出当前档
-            FillRound(r, D2D1::ColorF(1, 1, 1, 0.08f), 9.f);
-            const float mid = (r.left + r.right) * 0.5f;
-            const D2D1_RECT_F seg[2] = {
-                D2D1::RectF(r.left + 3.f, r.top + 5.f, mid - 1.5f, r.bottom - 5.f),
-                D2D1::RectF(mid + 1.5f, r.top + 5.f, r.right - 3.f, r.bottom - 5.f)
-            };
-            const wchar_t* names[2] = { L"软笔", L"硬笔" };
-            for (int i = 0; i < 2; ++i) {
-                const bool sel = (g_penModeIdx == i);
-                if (sel) FillRound(seg[i], D2D1::ColorF(0.96f, 0.96f, 0.98f, 1.f), 7.f);
-                TextIn(names[i], seg[i],
-                       sel ? D2D1::ColorF(0.10f, 0.10f, 0.12f, 1.f)
-                           : D2D1::ColorF(1, 1, 1, 0.62f),
-                       g_txt);
-            }
-        }
-        else if (b.id == ID_ERASER) {
-            if (g_eraserTool) FillRound(r, kHl, 8.f);
-            TextIn(L"橡皮", r, g_eraserTool ? kInkWhite : kDim, g_txt);
-        }
-        else if (b.id == ID_UNDO || b.id == ID_REDO) {
-            // 全局跨页栈：只要别的页还有动作也保持可点（点击后会询问是否跨页）
-            const bool en = (b.id == ID_UNDO) ? g_ink.CanUndo() : g_ink.CanRedo();
-            TextIn(b.id == ID_UNDO ? L"撤销" : L"重做", r,
-                   en ? kInkWhite : kDim, g_txtSm);
-        }
-        else if (b.id == ID_CLEAR) {
-            TextIn(L"清页", r, kInkWhite, g_txt);
-        }
-        else if (b.id == ID_EXIT) {
-            TextIn(L"×", r, kDim, g_txt);
-        }
+    const std::wstring path = IconPath(kIcoFile[id]);
+    ComPtr<IWICBitmapDecoder> dec;
+    HRESULT hr = g_wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnLoad, &dec);
+    if (FAILED(hr)) {
+        LogF(L"[icon] 打开失败 %s 0x%08X", kIcoFile[id], static_cast<unsigned>(hr));
+        return nullptr;
     }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame))) return nullptr;
+
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(g_wic->CreateFormatConverter(&conv))) return nullptr;
+    hr = conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                          WICBitmapDitherTypeNone, nullptr, 0.0,
+                          WICBitmapPaletteTypeMedianCut);
+    if (FAILED(hr)) return nullptr;
+
+    hr = g_dc->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &g_icoBmp[id]);
+    if (FAILED(hr)) {
+        LogF(L"[icon] 建位图失败 %s 0x%08X", kIcoFile[id], static_cast<unsigned>(hr));
+        return nullptr;
+    }
+    return g_icoBmp[id].Get();
+}
+
+static void DrawIcon(int id, const D2D1_RECT_F& dst, float alpha = 1.f)
+{
+    ID2D1Bitmap* bmp = GetIcon(id);
+    if (!bmp) return;
+    g_dc->DrawBitmap(bmp, dst, alpha,
+                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+}
+
+// ================= 资源包里没有的图标，用 D2D 矢量补（菜单/橡皮/退出/垃圾桶）=================
+
+static void GlyphMenu(const D2D1_RECT_F& r, D2D1_COLOR_F c)
+{
+    const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
+    g_brush->SetColor(c);
+    for (int i = -1; i <= 1; ++i) {
+        const float y = cy + i * 7.f;
+        g_dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(cx - 12, y - 1.6f, cx + 12, y + 1.6f), 1.6f, 1.6f),
+            g_brush.Get());
+    }
+}
+
+static void GlyphEraser(const D2D1_RECT_F& r, D2D1_COLOR_F c)
+{
+    const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
+    D2D1::Matrix3x2F old;
+    g_dc->GetTransform(&old);
+    g_dc->SetTransform(D2D1::Matrix3x2F::Rotation(-28.f, D2D1::Point2F(cx, cy)) * old);
+    g_brush->SetColor(c);
+    g_dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - 14, cy - 9, cx + 14, cy + 9), 4.f, 4.f),
+        g_brush.Get());
+    g_brush->SetColor(D2D1::ColorF(0, 0, 0, 0.25f));
+    g_dc->FillRectangle(D2D1::RectF(cx - 14, cy + 1, cx + 14, cy + 4), g_brush.Get());
+    g_dc->SetTransform(old);
+}
+
+static void GlyphExit(const D2D1_RECT_F& r, D2D1_COLOR_F c)
+{
+    const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
+    g_brush->SetColor(c);
+    g_dc->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - 13, cy - 12, cx + 3, cy + 12), 3.f, 3.f),
+        g_brush.Get(), 2.f);
+    g_dc->DrawLine(D2D1::Point2F(cx - 3, cy), D2D1::Point2F(cx + 13, cy), g_brush.Get(), 2.2f);
+    g_dc->DrawLine(D2D1::Point2F(cx + 7, cy - 6), D2D1::Point2F(cx + 13, cy), g_brush.Get(), 2.2f);
+    g_dc->DrawLine(D2D1::Point2F(cx + 7, cy + 6), D2D1::Point2F(cx + 13, cy), g_brush.Get(), 2.2f);
+}
+
+static void GlyphTrash(const D2D1_RECT_F& r, D2D1_COLOR_F c)
+{
+    const float cx = (r.left + r.right) * 0.5f, cy = (r.top + r.bottom) * 0.5f;
+    g_brush->SetColor(c);
+    g_dc->DrawLine(D2D1::Point2F(cx - 11, cy - 7), D2D1::Point2F(cx + 11, cy - 7), g_brush.Get(), 2.2f);
+    g_dc->DrawLine(D2D1::Point2F(cx - 4, cy - 11), D2D1::Point2F(cx + 4, cy - 11), g_brush.Get(), 2.2f);
+    g_dc->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - 9, cy - 5, cx + 9, cy + 12), 2.5f, 2.5f),
+        g_brush.Get(), 2.f);
+    g_dc->DrawLine(D2D1::Point2F(cx - 3, cy - 1), D2D1::Point2F(cx - 3, cy + 8), g_brush.Get(), 1.8f);
+    g_dc->DrawLine(D2D1::Point2F(cx + 3, cy - 1), D2D1::Point2F(cx + 3, cy + 8), g_brush.Get(), 1.8f);
+}
+
+// ================= 中间主控制条 =================
+
+static void DrawMainBar()
+{
+    FillRound(g_barBg, kBarBg, 14.f);
+
+    for (int id : kBarIds) {
+        const D2D1_RECT_F r = BtnRect(id);
+        const float cx = (r.left + r.right) * 0.5f;
+
+        bool active = false, enabled = true;
+        int ico = -1, icoOn = -1;
+        const wchar_t* label = L"";
+        D2D1_COLOR_F glyphColor = kInkWhite;
+
+        switch (id) {
+        case ID_MENU:   label = L"菜单"; break;
+        case ID_SELECT: active = !g_penEnabled;
+                        ico = ICO_SELECT; icoOn = ICO_SELECT_ON; label = L"选择"; break;
+        case ID_PEN:    active = (g_penEnabled && !g_eraserTool);
+                        ico = ICO_BRUSH; icoOn = ICO_BRUSH_ON; label = L"软笔"; break;
+        case ID_ERASER: active = g_eraserTool; label = L"橡皮";
+                        glyphColor = active ? kAccent : kInkWhite; break;
+        case ID_UNDO:   enabled = g_ink.CanUndo(); ico = ICO_UNDO; label = L"撤销"; break;
+        case ID_REDO:   enabled = g_ink.CanRedo(); ico = ICO_REDO; label = L"恢复"; break;
+        case ID_EXIT:   label = L"退出"; break;
+        }
+
+        const D2D1_COLOR_F labelColor = !enabled ? kDim : (active ? kAccent : kInkWhite);
+        if (active)
+            FillRound(D2D1::RectF(r.left + 4, r.top + 4, r.right - 4, r.bottom - 4),
+                      D2D1::ColorF(kAccent.r, kAccent.g, kAccent.b, 0.16f), 10.f);
+
+        const float alpha = enabled ? 1.f : 0.35f;
+        const D2D1_RECT_F ib = D2D1::RectF(cx - 15, r.top + 7, cx + 15, r.top + 37);
+
+        if (id == ID_MENU)            GlyphMenu(ib, enabled ? kInkWhite : kDim);
+        else if (id == ID_ERASER)      GlyphEraser(ib, glyphColor);
+        else if (id == ID_EXIT)        GlyphExit(ib, enabled ? kInkWhite : kDim);
+        else if (ico >= 0)             DrawIcon((active && icoOn >= 0) ? icoOn : ico, ib, alpha);
+
+        TextIn(label, D2D1::RectF(r.left, r.top + 38, r.right, r.bottom - 2),
+               labelColor, g_txtSm, -1.f);
+    }
+}
+
+// ================= 左下/右下翻页 + 顶部索引芯片 =================
+
+static void DrawCornerNav()
+{
+    FillRound(g_prevRc, kBarBg, 23.f);
+    FillRound(g_nextRc, kBarBg, 23.f);
+    TextIn(L"‹  上一页", g_prevRc, kInkWhite, g_txt, -2.f);
+    TextIn(L"下一页  ›", g_nextRc, kInkWhite, g_txt, -2.f);
+}
+
+static void DrawPageChip()
+{
+    const auto& st = g_probe.State();
+    FillRound(g_chipRc, kBarBg, 17.f);
+    wchar_t buf[48];
+    if (st.slideCount > 0)
+        swprintf_s(buf, L"第 %d / %d 页 · 索引", st.page, st.slideCount);
+    else
+        swprintf_s(buf, L"第 %d 页 · 索引", st.page);
+    TextIn(buf, g_chipRc, kInkWhite, g_txtSm, -1.f);
+}
+
+// ================= 软笔弹出面板（硬笔/软笔、六色、粗细）=================
+
+static void DrawPenPanel()
+{
+    const D2D1_RECT_F P = g_penPanelRc;
+    FillRound(P, kBarBg, 14.f);
+    g_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.12f));
+    g_dc->DrawRoundedRectangle(D2D1::RoundedRect(P, 14.f, 14.f), g_brush.Get(), 1.f);
+
+    // 软笔 / 硬笔 两张卡片（0 软笔，1 硬笔）
+    for (int i = 0; i < 2; ++i) {
+        const D2D1_RECT_F r = g_penTypeRc[i];
+        const bool sel = (g_penModeIdx == i);
+        FillRound(r, sel ? D2D1::ColorF(kAccent.r, kAccent.g, kAccent.b, 0.18f)
+                         : D2D1::ColorF(1, 1, 1, 0.07f), 10.f);
+        g_brush->SetColor(sel ? kAccent : D2D1::ColorF(1, 1, 1, 0.20f));
+        g_dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10.f, 10.f), g_brush.Get(),
+                                   sel ? 2.f : 1.f);
+
+        const float cy = (r.top + r.bottom) * 0.5f;
+        const D2D1_RECT_F ib = D2D1::RectF(r.left + 10, cy - 12, r.left + 34, cy + 12);
+        if (i == 0) DrawIcon(sel ? ICO_BRUSH_ON : ICO_BRUSH, ib);
+        else        DrawIcon(sel ? ICO_PENCIL_ON : ICO_PENCIL, ib);
+
+        TextIn(i == 0 ? L"软笔" : L"硬笔",
+               D2D1::RectF(r.left + 36, r.top, r.right - 2, r.bottom),
+               sel ? kAccent : kInkWhite, g_txtSm, -1.f);
+    }
+
+    // 六个色块
+    for (int i = 0; i < 6; ++i) {
+        const D2D1_RECT_F r = g_colorRc[i];
+        const float cx = (r.left + r.right) * 0.5f;
+        const float cy = (r.top + r.bottom) * 0.5f;
+        g_brush->SetColor(kColors[i]);
+        g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 18.f, 18.f), g_brush.Get());
+        const bool sel = (i == g_colorIdx);
+        g_brush->SetColor(sel ? kAccent : D2D1::ColorF(1, 1, 1, 0.25f));
+        const float ringR = sel ? 21.f : 19.5f;
+        g_dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringR, ringR),
+                          g_brush.Get(), sel ? 3.f : 1.2f);
+    }
+
+    // 粗细滑杆：绿色已选段 + 白色圆形拇指（拇指内显示数值，对照参考图）
+    TextIn(L"粗细", D2D1::RectF(P.left + 150, P.top + 106, P.left + 212, P.top + 142),
+           kDim, g_txtSm, -1.f);
+
+    const float x0 = g_sliderTrack.left, x1 = g_sliderTrack.right;
+    const float cy = (g_sliderTrack.top + g_sliderTrack.bottom) * 0.5f;
+    const float tx = SliderXFromWidth(g_widthPx);
+
+    FillRound(D2D1::RectF(x0, cy - 3, x1, cy + 3), D2D1::ColorF(1, 1, 1, 0.22f), 3.f);
+    if (tx > x0 + 1.f)
+        FillRound(D2D1::RectF(x0, cy - 3, tx, cy + 3), kAccent, 3.f);
+
+    g_brush->SetColor(D2D1::ColorF(1, 1, 1, 1));
+    g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tx, cy), 15.f, 15.f), g_brush.Get());
+    wchar_t wb[16];
+    swprintf_s(wb, L"%d", static_cast<int>(g_widthPx + 0.5f));
+    TextIn(wb, D2D1::RectF(tx - 15, cy - 15, tx + 15, cy + 15),
+           D2D1::ColorF(0.12f, 0.12f, 0.14f, 1), g_txtSm, -1.f);
+}
+
+// ================= 橡皮弹出面板（橡皮 / 清除笔迹 + 细中粗）=================
+
+static void DrawErasePanel()
+{
+    const D2D1_RECT_F P = g_erasePanelRc;
+    FillRound(P, kBarBg, 14.f);
+    g_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.12f));
+    g_dc->DrawRoundedRectangle(D2D1::RoundedRect(P, 14.f, 14.f), g_brush.Get(), 1.f);
+
+    // “橡皮擦”模式卡
+    {
+        const D2D1_RECT_F r = g_erModeRc;
+        const bool sel = g_eraserTool;
+        FillRound(r, sel ? D2D1::ColorF(kAccent.r, kAccent.g, kAccent.b, 0.18f)
+                         : D2D1::ColorF(1, 1, 1, 0.07f), 10.f);
+        g_brush->SetColor(sel ? kAccent : D2D1::ColorF(1, 1, 1, 0.20f));
+        g_dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10.f, 10.f), g_brush.Get(),
+                                   sel ? 2.f : 1.f);
+        const float cy = (r.top + r.bottom) * 0.5f;
+        GlyphEraser(D2D1::RectF(r.left + 12, cy - 13, r.left + 40, cy + 13),
+                    sel ? kAccent : kInkWhite);
+        TextIn(L"橡皮擦", D2D1::RectF(r.left + 44, r.top, r.right - 6, r.bottom),
+               sel ? kAccent : kInkWhite, g_txtSm, -1.f);
+    }
+
+    // “清除笔迹”动作卡（清当前页全部笔迹，可撤销）
+    {
+        const D2D1_RECT_F r = g_erClearRc;
+        FillRound(r, D2D1::ColorF(1, 1, 1, 0.07f), 10.f);
+        g_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.20f));
+        g_dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10.f, 10.f), g_brush.Get(), 1.f);
+        const float cy = (r.top + r.bottom) * 0.5f;
+        GlyphTrash(D2D1::RectF(r.left + 12, cy - 13, r.left + 40, cy + 13), kInkWhite);
+        TextIn(L"清除笔迹", D2D1::RectF(r.left + 44, r.top, r.right - 6, r.bottom),
+               kInkWhite, g_txtSm, -1.f);
+    }
+
+    // 细 / 中 / 粗 三档圆点
+    for (int i = 0; i < 3; ++i) {
+        const D2D1_RECT_F r = g_erSizeRc[i];
+        const bool sel = (g_eraseSizeIdx == i);
+        if (sel) {
+            FillRound(r, D2D1::ColorF(kAccent.r, kAccent.g, kAccent.b, 0.14f), 10.f);
+            g_brush->SetColor(kAccent);
+            g_dc->DrawRoundedRectangle(D2D1::RoundedRect(r, 10.f, 10.f), g_brush.Get(), 2.f);
+        }
+        const float cx = (r.left + r.right) * 0.5f;
+        const float cy = r.top + 34.f;
+        g_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.85f));
+        g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy),
+                                       kEraseWidth[i] * 0.5f, kEraseWidth[i] * 0.5f),
+                          g_brush.Get());
+        TextIn(kEraseName[i], D2D1::RectF(r.left, r.bottom - 28, r.right, r.bottom - 4),
+               sel ? kAccent : kDim, g_txtSm, -1.f);
+    }
+}
+
+static void DrawChrome()
+{
+    if (g_chrome.empty()) return;
+    DrawMainBar();
+    DrawCornerNav();
+    DrawPageChip();
+    if (g_panel == 1) DrawPenPanel();
+    else if (g_panel == 2) DrawErasePanel();
+}
+
+// 橡皮工具下跟随指针的圆形尺寸环（系统箭头仍保留，满足“批注时显示指针”）
+static void DrawEraserCursor()
+{
+    if (!g_eraserTool || !g_penEnabled || g_panel != 0 || !g_hover) return;
+    if (HitChrome(static_cast<int>(g_hx), static_cast<int>(g_hy)) != 0) return;
+
+    const float r = kEraseWidth[g_eraseSizeIdx] * 0.5f;
+    const D2D1_ELLIPSE e = D2D1::Ellipse(D2D1::Point2F(g_hx, g_hy), r, r);
+    g_brush->SetColor(D2D1::ColorF(0, 0, 0, 0.45f));
+    g_dc->DrawEllipse(e, g_brush.Get(), 3.f);
+    g_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.95f));
+    g_dc->DrawEllipse(e, g_brush.Get(), 1.4f);
+    g_brush->SetColor(D2D1::ColorF(1, 1, 1, 0.9f));
+    g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(g_hx, g_hy), 1.8f, 1.8f), g_brush.Get());
 }
 
 // ---------------------------------------------------------------- 书写
@@ -540,7 +875,8 @@ static Stroke* BeginStroke(UINT32 pid, PenMode mode, float x, float y, float pre
     Stroke s;
     s.mode = mode;
     s.color = kColors[g_colorIdx];
-    s.base = g_widthPx;
+    // 橡皮走独立的细/中/粗档位；画笔才用粗细滑杆值
+    s.base = (mode == PenMode::Eraser) ? kEraseWidth[g_eraseSizeIdx] : g_widthPx;
     s.t0 = static_cast<float>(NowMs());
     s.tEnd = s.t0;
     s.pageKey = PageKey();   // 钉住起笔页：即便书写中途被外部翻页，抬笔也提交回这一页
@@ -818,8 +1154,9 @@ static void Render()
 
         DrawLiveInk(strokes);
 
-        LayoutToolbar();
-        DrawToolbar();
+        LayoutChrome();
+        DrawEraserCursor();
+        DrawChrome();
     }
 
     const HRESULT hr = g_dc->EndDraw();
@@ -1043,34 +1380,112 @@ static void ApplyUndoRedo(bool undo)
     LogF(L"[edit] %s一步，影响页 key=%lld", undo ? L"撤销" : L"重做", affected);
 }
 
+// “索引”芯片：列出全部页，点哪页用 COM 跳到哪页（SlideShowView.GotoSlide）
+static void OpenIndexMenu()
+{
+    const auto& st = g_probe.State();
+    int n = st.slideCount;
+    if (n <= 0) n = std::max(1, st.page);
+    if (n <= 0) return;
+
+    std::vector<std::wstring> items;
+    items.reserve(static_cast<size_t>(n));
+    for (int i = 1; i <= n; ++i) {
+        wchar_t b[32];
+        swprintf_s(b, L"第 %d 页", i);
+        items.emplace_back(b);
+    }
+
+    const int sel = tray::PickFromMenu(items);   // 返回 1 基序号，0 = 取消
+    if (sel > 0) g_probe.GotoSlideIndex(sel);
+}
+
 static void OnToolbar(int id)
 {
-    LogF(L"[ui] 工具条 id=%d", id);
+    LogF(L"[ui] 控件 id=%d", id);
 
-    if (id == ID_PEN) {
-        SetPenEnabled(!g_penEnabled);
-        g_eraserTool = false;   // 「笔/手」键总是回到书写工具
-    } else if (id >= ID_COLOR0 && id < ID_COLOR0 + 6) {
+    // 六个颜色块（ID 连续，MSVC 不支持 case 区间，单独判断）
+    if (id >= ID_COLOR0 && id < ID_COLOR0 + 6) {
         g_colorIdx = id - ID_COLOR0;
         g_eraserTool = false;   // 选颜色即回到画笔
-    } else if (id == ID_MODE) {
-        g_penModeIdx = (g_penModeIdx + 1) % 2;
-        g_eraserTool = false;   // 切换软/硬笔也退出橡皮
-    } else if (id == ID_ERASER) {
-        g_eraserTool = !g_eraserTool;
-        // 橡皮必须吃到指针输入：若当前是“穿透给 PPT”的手模式，先切回可书写
-        if (g_eraserTool && !g_penEnabled) SetPenEnabled(true);
-    } else if (id == ID_UNDO || id == ID_REDO) {
-        ApplyUndoRedo(id == ID_UNDO);
-    } else if (id == ID_CLEAR) {
-        // 只清当前页，其他页不动；清页整批进撤销栈，可一键恢复
+        return;
+    }
+
+    switch (id) {
+    case ID_MENU:
+        // 与托盘右键完全一致：打开笔记目录 / 回放 / 退出 playback 进程
+        tray::ShowContextMenuAtCursor();
+        break;
+
+    case ID_SELECT:
+        // 选择工具 = 不批注，指针/点击全部穿透给 PowerPoint
+        if (g_penEnabled) {
+            SetPenEnabled(false);
+            g_eraserTool = false;
+            g_panel = 0;
+        } else {
+            SetPenEnabled(true, /*force=*/true);
+        }
+        break;
+
+    case ID_PEN:
+        g_eraserTool = false;
+        if (!g_penEnabled) SetPenEnabled(true);
+        g_panel = (g_panel == 1) ? 0 : 1;   // 再点一次收起软笔面板
+        break;
+
+    case ID_ERASER:
+        g_eraserTool = true;
+        if (!g_penEnabled) SetPenEnabled(true);
+        g_panel = (g_panel == 2) ? 0 : 2;
+        break;
+
+    case ID_PEN_SOFT:
+        g_penModeIdx = 0;
+        g_eraserTool = false;
+        break;
+    case ID_PEN_HARD:
+        g_penModeIdx = 1;
+        g_eraserTool = false;
+        break;
+
+    case ID_ERASE_MODE:
+        g_eraserTool = true;
+        if (!g_penEnabled) SetPenEnabled(true);
+        break;
+
+    case ID_ERASE_SIZE0:
+    case ID_ERASE_SIZE0 + 1:
+    case ID_ERASE_SIZE0 + 2:
+        g_eraseSizeIdx = id - ID_ERASE_SIZE0;
+        g_eraserTool = true;
+        if (!g_penEnabled) SetPenEnabled(true);
+        break;
+
+    case ID_UNDO: ApplyUndoRedo(true);  break;
+    case ID_REDO: ApplyUndoRedo(false); break;
+
+    case ID_CLEAR:
+        // 清除当前页全部笔迹；整批进全局撤销栈，可跨页撤销恢复
         g_ink.Clear(PageKey());
         g_live.clear();
         g_dirty = true;
         SaveIfDirty();
-        LogLine(L"[ink] 清页（可撤销）");
-    } else if (id == ID_EXIT) {
-        DestroyWindow(g_hwnd);
+        LogLine(L"[ink] 清除本页全部笔迹（可撤销）");
+        break;
+
+    case ID_PREV: g_probe.PrevSlide(); break;
+    case ID_NEXT: g_probe.NextSlide(); break;
+    case ID_PAGE: OpenIndexMenu(); break;
+
+    case ID_EXIT:
+        // 一键退出 PowerPoint 全屏放映；playback 进程仍常驻托盘
+        g_panel = 0;
+        g_probe.ExitShow();
+        break;
+
+    case ID_PANEL_BG:
+        break;   // 点在面板空白处：仅吞掉，不起笔
     }
 }
 
@@ -1261,17 +1676,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         const UINT32 pid = GET_POINTERID_WPARAM(wParam);
 
         // 粗细滑块优先于普通按钮：触摸/笔也要能拖
-        const int hit = HitToolbar(cx, cy);
+        const int hit = HitChrome(cx, cy);
         if (hit == ID_WIDTH_SLIDE) {
             SliderBegin(pid, cx);
             Render();
             return 0;
         }
 
-        // 分段控件按落点左右决定档位
-        if (hit == ID_MODE) { SetModeFromX(static_cast<float>(cx)); Render(); return 0; }
-
         if (hit) { OnToolbar(hit); Render(); return 0; }
+
+        // 点到空白画布：先收起弹出面板，再开始书写
+        g_panel = 0;
 
         POINTER_INPUT_TYPE t = PT_MOUSE;
         if (!GetPointerType(pid, &t)) return 0;
@@ -1285,6 +1700,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_POINTERUPDATE: {
         if (!g_probe.State().inShow) return 0;
         const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+
+        {   // 指针屏幕坐标 -> 客户区，供橡皮尺寸环跟随
+            POINT hp{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            g_hx = static_cast<float>(hp.x - g_winX);
+            g_hy = static_cast<float>(hp.y - g_winY);
+            g_hover = true;
+        }
 
         // 正在拖滑块：只更新数值，不产生笔迹
         if (SliderActive(pid)) {
@@ -1340,15 +1762,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if ((GetMessageExtraInfo() & 0xFFFFFF00ULL) == 0xFF515700ULL) return 0;
         if (!g_probe.State().inShow) return 0;
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        const int hit = HitToolbar(pt.x, pt.y);
+        const int hit = HitChrome(pt.x, pt.y);
         if (hit == ID_WIDTH_SLIDE) {
             SliderBegin(0xFFFFFFFFu, pt.x);
             SetCapture(hwnd);
             Render();
             return 0;
         }
-        if (hit == ID_MODE) { SetModeFromX(static_cast<float>(pt.x)); Render(); return 0; }
         if (hit) { OnToolbar(hit); Render(); return 0; }
+
+        g_panel = 0;   // 点空白画布收起弹出面板
 
         const PenMode mouseMode = g_eraserTool
             ? PenMode::Eraser
@@ -1362,6 +1785,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_MOUSEMOVE:
         if ((GetMessageExtraInfo() & 0xFFFFFF00ULL) == 0xFF515700ULL) break;
+        // WM_MOUSEMOVE 的 lParam 已经是客户区坐标
+        g_hx = static_cast<float>(GET_X_LPARAM(lParam));
+        g_hy = static_cast<float>(GET_Y_LPARAM(lParam));
+        g_hover = true;
         if (SliderActive(0xFFFFFFFFu)) {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             SliderMove(0xFFFFFFFFu, pt.x);
@@ -1397,6 +1824,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             ReleaseCapture();
             Render();
             return 0;
+        }
+        break;
+
+    case WM_SETCURSOR:
+        // 浮层客户区始终显示普通指针箭头；橡皮的尺寸由额外圆环表达
+        if (LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return TRUE;
         }
         break;
 

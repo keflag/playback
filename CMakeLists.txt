@@ -29,3 +29,10 @@ target_link_libraries(playback PRIVATE
     oleacc ole32 oleaut32 user32 gdi32 shell32
     windowscodecs comctl32
 )
+
+# 工具条 PNG 图标复制到可执行文件旁的 icons\，运行时按 exe 目录加载
+add_custom_command(TARGET playback POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/icons"
+            "$<TARGET_FILE_DIR:playback>/icons"
+    COMMENT "Copying icons/ next to playback.exe")
