@@ -1,13 +1,14 @@
 ﻿// main.cpp —— PowerPoint 放映批注浮层
 //
 // 职责：
-//   书写（触摸 / 笔 / 鼠标）· 换颜色 · 调粗细 · 软笔 / 硬笔 · 清页 · 撤销 / 重做 · 当前页笔迹回放
-// 不做：橡皮、图形识别、荧光笔、激光笔、白板、导出、录音、WPS 兼容。
+//   书写（触摸 / 笔 / 鼠标）· 换颜色 · 调粗细 · 软笔 / 硬笔 · 清页 · 撤销 / 重做
+// 课后回放统一走独立回放窗口（托盘「回放」/ --play），批注浮层内不再放迷你回放。
+// 不做：图形识别、荧光笔、激光笔、白板、导出、录音、WPS 兼容。
 //
 // 结构：探测 PowerPoint 放映窗口（screenClass）+ 自绘的透明置顶浮层（DirectComposition）。
 // 不写加载项、不注入、不 hook，放映状态只经公开 COM 接口读取。
 //
-// 热键：F7 回放窗  F8 笔 / 穿透  F9 软笔 / 硬笔  F10 粗细  F11 颜色  F12 退出
+// 热键：F8 笔 / 穿透  F9 软笔 / 硬笔  F10 粗细  F11 颜色  F12 退出
 //       放映中 Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 重做（退出放映即释放）
 // 日志：exe 同目录 playback.log
 
@@ -248,20 +249,6 @@ static HRESULT InitGraphics()
     return S_OK;
 }
 
-// ---------------------------------------------------------------- 回放状态
-
-struct ReplayState
-{
-    bool   active = false;
-    bool   paused = false;
-    double start = 0;       // 播放起点（暂停时会被推后）
-    double pausedAt = 0;
-    double dur = 0;         // 压缩后的总时长
-    std::vector<double> off;   // 每笔在时间轴上的起点，笔间空隙已压缩
-};
-
-static ReplayState g_replay;
-
 // ---------------------------------------------------------------- 工具条
 
 struct TBtn { int id; D2D1_RECT_F r; };
@@ -276,7 +263,6 @@ static const int ID_COLOR0 = 10;   // 10..15 六个色点
 static const int ID_WIDTH_SLIDE = 21;   // 粗细滑块，整块都是命中区
 static const int ID_MODE = 30;
 static const int ID_CLEAR = 40;
-static const int ID_REPLAY = 41;
 static const int ID_UNDO = 42;
 static const int ID_REDO = 43;
 static const int ID_EXIT = 50;
@@ -629,75 +615,6 @@ static PenMode ModeFor(POINTER_INPUT_TYPE, UINT32)
     return g_penModeIdx == 1 ? PenMode::Hard : PenMode::Pseudo;
 }
 
-// ---------------------------------------------------------------- 回放实现
-
-static void StartReplay()
-{
-    auto& strokes = g_ink.Page(PageKey()).strokes;
-    if (strokes.empty()) return;
-
-    // 笔间空隙压到最多 600ms：真实课堂上一笔到下一笔可能隔几分钟，
-    // 原样回放会让人以为程序卡死
-    const double kMaxGap = 600.0;
-
-    g_replay.off.clear();
-    g_replay.off.reserve(strokes.size());
-
-    double cursor = 0;
-    double prevEnd = -1e30;
-    for (size_t i = 0; i < strokes.size(); ++i) {
-        const Stroke& s = strokes[i];
-        if (i > 0) {
-            const double gap = std::clamp(static_cast<double>(s.t0) - prevEnd, 0.0, kMaxGap);
-            cursor += gap;
-        }
-        g_replay.off.push_back(cursor);
-        // 每笔至少占 16ms，否则单点笔会被压成 0 长度
-        cursor += std::max(16.0, static_cast<double>(s.tEnd) - static_cast<double>(s.t0));
-        prevEnd = std::max(prevEnd, static_cast<double>(s.tEnd));
-    }
-
-    g_replay.active = true;
-    g_replay.start = NowMs();
-    g_replay.dur = cursor;
-    LogF(L"[replay] 开始 用时=%.0fms 笔数=%d", g_replay.dur, static_cast<int>(strokes.size()));
-}
-
-static void StopReplay()
-{
-    if (g_replay.active) LogLine(L"[replay] 停止");
-    g_replay.active = false;
-    g_replay.paused = false;
-}
-
-static double ReplayClock()
-{
-    if (!g_replay.active) return 0;
-    const double now = g_replay.paused ? g_replay.pausedAt : NowMs();
-    return std::clamp(now - g_replay.start, 0.0, g_replay.dur);
-}
-
-static void ReplaySetPaused(bool pause)
-{
-    if (!g_replay.active || g_replay.paused == pause) return;
-    if (pause) {
-        g_replay.paused = true;
-        g_replay.pausedAt = NowMs();
-    } else {
-        // 把暂停过去的这段时间从起点推后，恢复播放时进度不跳
-        g_replay.start += NowMs() - g_replay.pausedAt;
-        g_replay.paused = false;
-    }
-}
-
-static void ReplaySeek(double t)
-{
-    if (!g_replay.active) return;
-    t = std::clamp(t, 0.0, g_replay.dur);
-    g_replay.start = NowMs() - t;
-    if (g_replay.paused) g_replay.pausedAt = NowMs();
-}
-
 // ---------------------------------------------------------------- 渲染
 
 static void DrawDot(const D2D1_COLOR_F& c, float x, float y, float w)
@@ -779,17 +696,8 @@ static void Render()
         const long long key = PageKey();
         auto& strokes = g_ink.Page(key).strokes;
 
-        if (g_replay.active) {
-            const double c = ReplayClock();
-            const size_t n = std::min(strokes.size(), g_replay.off.size());
-            for (size_t i = 0; i < n; ++i)
-                DrawStroke(strokes[i], c - g_replay.off[i]);
-            // 播到头停在完整画面并自动暂停（按钮随之变回"播放"）
-            if (!g_replay.paused && c >= g_replay.dur) ReplaySetPaused(true);
-        } else {
-            for (auto& s : strokes) DrawStroke(s, -1);
-            for (auto& kv : g_live) DrawStroke(kv.second, -1, true);
-        }
+        for (auto& s : strokes) DrawStroke(s, -1);
+        for (auto& kv : g_live) DrawStroke(kv.second, -1, true);
 
         LayoutToolbar();
         DrawToolbar();
@@ -803,202 +711,6 @@ static void Render()
     } else {
         g_pendingRender = true;   // 这一帧没画成，下一拍重试
     }
-}
-
-// ---------------------------------------------------------------- 回放窗口
-//
-// 回放是独立小窗（播放 / 暂停 / 重播 / 进度条 / 关闭），不挤进批注工具条。
-// 用 ID2D1HwndRenderTarget 自绘，和浮层的 DirectComposition 是两套互不干扰的渲染路径。
-
-static HWND g_rwnd = nullptr;
-static ComPtr<ID2D1HwndRenderTarget> g_rt;
-static ComPtr<ID2D1SolidColorBrush>  g_rtBrush;
-static const int RW_W = 384, RW_H = 64;
-
-static D2D1_RECT_F RwBtnPlay()  { return D2D1::RectF(10.f, 12.f, 74.f, 52.f); }
-static D2D1_RECT_F RwBtnAgain() { return D2D1::RectF(78.f, 12.f, 136.f, 52.f); }
-static D2D1_RECT_F RwBar()      { return D2D1::RectF(146.f, 26.f, 340.f, 38.f); }
-static D2D1_RECT_F RwBtnClose() { return D2D1::RectF(346.f, 18.f, 374.f, 46.f); }
-
-static bool RwHit(const D2D1_RECT_F& r, int x, int y)
-{
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-}
-
-static void RwFill(const D2D1_RECT_F& r, const D2D1_COLOR_F& c, float rad)
-{
-    if (!g_rtBrush) return;
-    g_rtBrush->SetColor(c);
-    g_rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), g_rtBrush.Get());
-}
-
-static void RwText(const wchar_t* s, const D2D1_RECT_F& r, const D2D1_COLOR_F& c,
-                   const ComPtr<IDWriteTextFormat>& f, float dy = -4.f)
-{
-    if (!g_rtBrush || !f || !s) return;
-    g_rtBrush->SetColor(c);
-    g_rt->DrawTextW(s, static_cast<UINT32>(wcslen(s)), f.Get(),
-                    D2D1::RectF(r.left, r.top + dy, r.right, r.bottom + dy), g_rtBrush.Get());
-}
-
-static void DrawReplayWindow()
-{
-    if (!g_rt || !g_rtBrush) return;
-
-    g_rt->BeginDraw();
-    g_rt->Clear(D2D1::ColorF(0.07f, 0.07f, 0.09f, 1.f));
-
-    const bool playing = g_replay.active && !g_replay.paused;
-
-    RwFill(RwBtnPlay(), D2D1::ColorF(1, 1, 1, playing ? 0.22f : 0.12f), 8.f);
-    RwText(playing ? L"暂停" : L"播放", RwBtnPlay(), D2D1::ColorF(1, 1, 1, 0.95f), g_txt);
-
-    RwFill(RwBtnAgain(), D2D1::ColorF(1, 1, 1, 0.12f), 8.f);
-    RwText(L"重播", RwBtnAgain(), D2D1::ColorF(1, 1, 1, 0.95f), g_txt);
-
-    const auto bar = RwBar();
-    RwFill(bar, D2D1::ColorF(1, 1, 1, 0.16f), 3.f);
-
-    if (g_replay.dur > 0) {
-        const float p = std::clamp(static_cast<float>(ReplayClock() / g_replay.dur), 0.f, 1.f);
-        D2D1_RECT_F fill = bar;
-        fill.right = bar.left + (bar.right - bar.left) * p;
-        if (fill.right > fill.left + 1.f) RwFill(fill, D2D1::ColorF(1.f, 0.55f, 0.35f, 0.95f), 3.f);
-    }
-
-    RwText(L"×", RwBtnClose(), D2D1::ColorF(1, 1, 1, 0.6f), g_txt);
-
-    g_rt->EndDraw();
-}
-
-static void PositionReplayWindow()
-{
-    if (!g_rwnd) return;
-    const int x = g_winX + static_cast<int>(g_w) - RW_W - 16;
-    const int y = g_winY + static_cast<int>(g_h) - RW_H - 72;   // 让开底部工具条
-    SetWindowPos(g_rwnd, HWND_TOPMOST, x, y, RW_W, RW_H, SWP_NOACTIVATE);
-}
-
-static void HideReplayWindow()
-{
-    if (!g_rwnd) return;
-    KillTimer(g_rwnd, 1);
-    ShowWindow(g_rwnd, SW_HIDE);
-    StopReplay();
-    Render();
-}
-
-static void ShowReplayWindow()
-{
-    if (!g_probe.State().inShow || !g_rwnd) return;
-    if (g_ink.Page(PageKey()).strokes.empty()) {
-        LogLine(L"[replay] 本页没有笔迹");
-        return;
-    }
-
-    StartReplay();
-    PositionReplayWindow();
-    ShowWindow(g_rwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(g_rwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SetTimer(g_rwnd, 1, 30, nullptr);   // 30ms 刷新，进度条才走得顺
-    InvalidateRect(g_rwnd, nullptr, FALSE);
-    LogLine(L"[replay] 窗口打开");
-}
-
-static void ToggleReplayWindow()
-{
-    if (g_rwnd && IsWindowVisible(g_rwnd)) HideReplayWindow();
-    else ShowReplayWindow();
-}
-
-static LRESULT CALLBACK ReplayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
-{
-    switch (msg) {
-
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        BeginPaint(h, &ps);
-        DrawReplayWindow();
-        EndPaint(h, &ps);
-        return 0;
-    }
-
-    case WM_TIMER:
-        if (wp == 1) {
-            if (g_replay.active && !g_replay.paused) InvalidateRect(h, nullptr, FALSE);
-            return 0;
-        }
-        break;
-
-    case WM_LBUTTONDOWN: {
-        const int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
-
-        if (RwHit(RwBtnClose(), x, y)) { HideReplayWindow(); return 0; }
-
-        if (RwHit(RwBtnPlay(), x, y)) {
-            // 已经播完再点"播放"就从头来
-            if (g_replay.paused && ReplayClock() >= g_replay.dur - 1.0) ReplaySeek(0);
-            ReplaySetPaused(!g_replay.paused);
-            InvalidateRect(h, nullptr, FALSE);
-            return 0;
-        }
-
-        if (RwHit(RwBtnAgain(), x, y)) {
-            ReplaySeek(0);
-            ReplaySetPaused(false);
-            InvalidateRect(h, nullptr, FALSE);
-            return 0;
-        }
-
-        // 点进度条跳转
-        if (RwHit(RwBar(), x, y) && g_replay.dur > 0) {
-            const auto bar = RwBar();
-            const float t = std::clamp((x - bar.left) / (bar.right - bar.left), 0.f, 1.f);
-            ReplaySeek(t * g_replay.dur);
-            InvalidateRect(h, nullptr, FALSE);
-            return 0;
-        }
-        return 0;
-    }
-
-    case WM_CLOSE:
-        HideReplayWindow();
-        return 0;
-    }
-
-    return DefWindowProcW(h, msg, wp, lp);
-}
-
-static void InitReplayWindow(HINSTANCE hInst)
-{
-    WNDCLASSEXW rc{};
-    rc.cbSize = sizeof(rc);
-    rc.style = CS_HREDRAW | CS_VREDRAW;
-    rc.lpfnWndProc = ReplayWndProc;
-    rc.hInstance = hInst;
-    rc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    rc.lpszClassName = L"PlaybackReplay";
-    if (!RegisterClassExW(&rc)) {
-        LogLine(L"[replay] RegisterClassEx 失败");
-        return;
-    }
-
-    g_rwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                             rc.lpszClassName, L"笔迹回放", WS_POPUP,
-                             0, 0, RW_W, RW_H, nullptr, nullptr, hInst, nullptr);
-    if (!g_rwnd) {
-        LogLine(L"[replay] CreateWindowEx 失败");
-        return;
-    }
-
-    if (g_d2d) {
-        g_d2d->CreateHwndRenderTarget(
-            D2D1::RenderTargetProperties(),
-            D2D1::HwndRenderTargetProperties(g_rwnd, D2D1::SizeU(RW_W, RW_H)),
-            &g_rt);
-        if (g_rt) g_rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_rtBrush);
-    }
-    LogLine(L"[replay] 回放窗口就绪");
 }
 
 // ---------------------------------------------------------------- 落盘
@@ -1104,12 +816,6 @@ static void SyncOverlayToShow()
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
 
-        // 回放窗口同为 topmost：必须排在浮层之后抬起，否则被浮层盖住点不到
-        if (g_rwnd && IsWindowVisible(g_rwnd)) {
-            SetWindowPos(g_rwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-
         // 页码/SlideID 变化（键盘方向键、翻页笔、在 PPT 上点翻页）同样必须立即重绘：
         // 本窗是按需渲染，不主动置脏就会一直显示旧页笔迹与旧页码，直到下一次指针输入。
         const long long keyNow = PageKey();
@@ -1127,12 +833,7 @@ static void SyncOverlayToShow()
             // 不会被上一场遗留的撤销动作（尤其清页动作）一次性带走。
             SaveIfDirty();
             g_ink.ClearHistory();
-            StopReplay();
             UnregisterEditHotkeys();
-            if (g_rwnd && IsWindowVisible(g_rwnd)) {
-                KillTimer(g_rwnd, 1);
-                ShowWindow(g_rwnd, SW_HIDE);
-            }
             g_live.clear();
             ShowWindow(g_hwnd, SW_HIDE);
             g_visible = false;
@@ -1144,7 +845,7 @@ static void SyncOverlayToShow()
 
 // ---------------------------------------------------------------- 工具条动作
 
-// 撤销/重做当前页：会改动已落盘内容，立即保存；若正在回放先停下，避免画面与数据错位
+// 撤销/重做当前页：会改动已落盘内容，立即保存
 static void ApplyUndoRedo(bool undo)
 {
     const long long key = PageKey();
@@ -1153,7 +854,6 @@ static void ApplyUndoRedo(bool undo)
     const bool changed = undo ? g_ink.Undo(key) : g_ink.Redo(key);
     if (!changed) return;
 
-    if (g_replay.active) StopReplay();
     g_live.clear();
     g_dirty = true;
     SaveIfDirty();
@@ -1174,10 +874,8 @@ static void OnToolbar(int id)
         ApplyUndoRedo(id == ID_UNDO);
     } else if (id == ID_CLEAR) {
         // 只清当前页，其他页不动；清页整批进撤销栈，可一键恢复
-        if (g_rwnd && IsWindowVisible(g_rwnd)) HideReplayWindow();
         g_ink.Clear(PageKey());
         g_live.clear();
-        StopReplay();
         g_dirty = true;
         SaveIfDirty();
         LogLine(L"[ink] 清页（可撤销）");
@@ -1247,13 +945,10 @@ static void DoCapture(double now)
     bool ok = cap::CaptureWindow(st.screenHwnd, rc, path, 0);
     if (!ok) {
         const bool ovVis = g_visible && g_hwnd && IsWindowVisible(g_hwnd);
-        const bool rwVis = g_rwnd && IsWindowVisible(g_rwnd);
         if (ovVis) ShowWindow(g_hwnd, SW_HIDE);
-        if (rwVis) ShowWindow(g_rwnd, SW_HIDE);
         Sleep(70);   // 等 DWM 把浮层隐藏后的画面合成出来
         ok = cap::CaptureScreen(rc, path, 0);
         if (ovVis) ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
-        if (rwVis) ShowWindow(g_rwnd, SW_SHOWNOACTIVATE);
         LogLine(L"[session] PrintWindow 抓帧失败，改用屏幕兜底");
     }
 
@@ -1335,9 +1030,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // 分段控件按落点左右决定档位
         if (hit == ID_MODE) { SetModeFromX(static_cast<float>(cx)); Render(); return 0; }
 
-        // 工具条始终可用（回放中也要能清页、退出），只是回放中不许画
         if (hit) { OnToolbar(hit); Render(); return 0; }
-        if (g_replay.active) return 0;
 
         POINTER_INPUT_TYPE t = PT_MOUSE;
         if (!GetPointerType(pid, &t)) return 0;
@@ -1349,7 +1042,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     case WM_POINTERUPDATE: {
-        if (!g_probe.State().inShow || g_replay.active) return 0;
+        if (!g_probe.State().inShow) return 0;
         const UINT32 pid = GET_POINTERID_WPARAM(wParam);
 
         // 正在拖滑块：只更新数值，不产生笔迹
@@ -1415,7 +1108,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (hit == ID_MODE) { SetModeFromX(static_cast<float>(pt.x)); Render(); return 0; }
         if (hit) { OnToolbar(hit); Render(); return 0; }
-        if (g_replay.active) return 0;
 
         Stroke* s = BeginStroke(0xFFFFFFFFu,
                                 g_penModeIdx == 1 ? PenMode::Hard : PenMode::Pseudo,
@@ -1478,7 +1170,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case 4: g_penModeIdx = (g_penModeIdx + 1) % 2; Render(); return 0;                // F9
         case 5: SetPenEnabled(!g_penEnabled); Render(); return 0;                         // F8
-        case 6: ToggleReplayWindow(); return 0;                                           // F7
         case 7: ApplyUndoRedo(true);  Render(); return 0;                                 // Ctrl+Z
         case 8: ApplyUndoRedo(false); Render(); return 0;                                 // Ctrl+Y
         case 9: ApplyUndoRedo(false); Render(); return 0;                                 // Ctrl+Shift+Z
@@ -1498,7 +1189,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_inkPath = InkPathFor(st.presName);
                 g_ink.ClearAll();
                 g_live.clear();
-                StopReplay();
 
                 const bool fileExisted =
                     GetFileAttributesW(g_inkPath.c_str()) != INVALID_FILE_ATTRIBUTES;
@@ -1606,15 +1296,12 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         return 2;
     }
 
-    InitReplayWindow(hInst);
-
     // 窗口平时隐藏，只在检测到放映时出现；热键注册在窗口上，所以隐藏时也有效
     RegisterHotKey(g_hwnd, 1, 0, VK_F12);
     RegisterHotKey(g_hwnd, 2, 0, VK_F11);
     RegisterHotKey(g_hwnd, 3, 0, VK_F10);
     RegisterHotKey(g_hwnd, 4, 0, VK_F9);
     RegisterHotKey(g_hwnd, 5, 0, VK_F8);
-    RegisterHotKey(g_hwnd, 6, 0, VK_F7);
 
     SetTimer(g_hwnd, 2, 250, nullptr);   // 放映探测
     SetTimer(g_hwnd, 1, 16, nullptr);    // 渲染节拍（约 60fps）
